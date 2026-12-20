@@ -1,0 +1,14 @@
+{
+  "name": "hospital-management-system",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Full-stack Hospital Management System (HMS) built with React, Vite, Node.js, Express, and MySQL.",
+  "scripts": {
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "start:server": "npm --prefix server start",
+    "build:client": "npm --prefix client run build",
+    "lint:client": "npm --prefix client run lint",
+    "test": "node --test tests/api/api.smoke.test.js tests/integration/app.integration.test.js"
+  }
+}
