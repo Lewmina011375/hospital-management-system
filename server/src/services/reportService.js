@@ -1,175 +1,335 @@
-const { query } = require('../config/database');
+const {
+  getCollection,
+  stripId,
+  todayISO,
+  addDaysISO,
+} = require('../config/database');
+
+function countBy(items, keyFn) {
+  const map = new Map();
+  for (const item of items) {
+    const key = keyFn(item);
+    map.set(key, (map.get(key) || 0) + 1);
+  }
+  return Array.from(map.entries());
+}
 
 async function getDashboardSummary() {
+  const today = todayISO();
+  const soon = addDaysISO(30);
+
   const [
-    patientCounts,
-    todayAppointments,
-    revenueSummary,
-    labRequests,
-    pharmacyAlerts,
-    recentAppointments,
-    lowStockItems,
+    patientsCol,
+    appointmentsCol,
+    billsCol,
+    labsCol,
+    medsCol,
+    doctorsCol,
+    deptsCol,
   ] = await Promise.all([
-    query(`
-      SELECT
-        COUNT(*) AS total_patients,
-        COALESCE(SUM(CASE WHEN patient_type = 'Inpatient' THEN 1 ELSE 0 END), 0) AS inpatient_count,
-        COALESCE(SUM(CASE WHEN patient_type = 'Outpatient' THEN 1 ELSE 0 END), 0) AS outpatient_count
-      FROM dbo.patients WHERE is_active = 1
-    `),
-    query(`
-      SELECT
-        COUNT(*) AS total_today,
-        COALESCE(SUM(CASE WHEN status = 'Scheduled' THEN 1 ELSE 0 END), 0) AS scheduled_today,
-        COALESCE(SUM(CASE WHEN status = 'Checked In' THEN 1 ELSE 0 END), 0) AS checked_in_today,
-        COALESCE(SUM(CASE WHEN status = 'Completed' THEN 1 ELSE 0 END), 0) AS completed_today
-      FROM dbo.appointments WHERE appointment_date = CAST(GETDATE() AS DATE)
-    `),
-    query(`
-      SELECT
-        COALESCE(SUM(total_amount), 0) AS total_billed,
-        COALESCE(SUM(paid_amount), 0) AS total_collected,
-        COALESCE(SUM(total_amount - paid_amount), 0) AS total_pending
-      FROM dbo.bills
-    `),
-    query(`
-      SELECT
-        COUNT(*) AS total_requests,
-        COALESCE(SUM(CASE WHEN report_status IN ('Requested', 'Sample Collected', 'In Progress') THEN 1 ELSE 0 END), 0) AS pending_requests,
-        COALESCE(SUM(CASE WHEN report_status = 'Completed' THEN 1 ELSE 0 END), 0) AS completed_requests
-      FROM dbo.laboratory_tests
-    `),
-    query(`
-      SELECT
-        COALESCE(SUM(CASE WHEN stock_quantity <= reorder_level THEN 1 ELSE 0 END), 0) AS low_stock_count,
-        COALESCE(SUM(CASE WHEN expiry_date <= DATEADD(DAY, 30, CAST(GETDATE() AS DATE)) THEN 1 ELSE 0 END), 0) AS expiring_soon_count
-      FROM dbo.medicines WHERE is_active = 1
-    `),
-    query(`
-      SELECT TOP (6) a.id, a.appointment_code, a.appointment_date, a.appointment_time, a.status, a.reason,
-             CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
-             CONCAT(d.first_name, ' ', d.last_name) AS doctor_name,
-             dep.name AS department_name
-      FROM dbo.appointments a
-      JOIN dbo.patients p ON p.id = a.patient_id
-      JOIN dbo.doctors d ON d.id = a.doctor_id
-      LEFT JOIN dbo.departments dep ON dep.id = a.department_id
-      ORDER BY a.appointment_date DESC, a.appointment_time ASC
-    `),
-    query(`
-      SELECT TOP (6) id, medicine_code, name, stock_quantity, reorder_level, expiry_date, unit
-      FROM dbo.medicines
-      WHERE is_active = 1
-        AND (stock_quantity <= reorder_level OR expiry_date <= DATEADD(DAY, 30, CAST(GETDATE() AS DATE)))
-      ORDER BY stock_quantity ASC
-    `),
+    getCollection('patients'),
+    getCollection('appointments'),
+    getCollection('bills'),
+    getCollection('laboratory_tests'),
+    getCollection('medicines'),
+    getCollection('doctors'),
+    getCollection('departments'),
   ]);
 
+  const [patients, appointments, bills, labs, meds, doctors, depts] = await Promise.all([
+    patientsCol.find({ is_active: true }).toArray(),
+    appointmentsCol.find({}).sort({ appointment_date: -1, appointment_time: 1 }).toArray(),
+    billsCol.find({}).toArray(),
+    labsCol.find({}).toArray(),
+    medsCol.find({ is_active: true }).toArray(),
+    doctorsCol.find({}).toArray(),
+    deptsCol.find({}).toArray(),
+  ]);
+
+  const pMap = new Map(patients.map((p) => [p.id, p]));
+  const dMap = new Map(doctors.map((d) => [d.id, d]));
+  const deptMap = new Map(depts.map((d) => [d.id, d.name]));
+
+  const todayApts = appointments.filter((a) => String(a.appointment_date).slice(0, 10) === today);
+  const totalBilled = bills.reduce((sum, b) => sum + Number(b.total_amount || 0), 0);
+  const totalCollected = bills.reduce((sum, b) => sum + Number(b.paid_amount || 0), 0);
+
+  const lowStock = meds.filter((m) => Number(m.stock_quantity) <= Number(m.reorder_level));
+  const expiringSoon = meds.filter((m) => String(m.expiry_date).slice(0, 10) <= soon);
+
+  const recentAppointments = appointments.slice(0, 6).map((a) => {
+    const p = pMap.get(a.patient_id);
+    const d = dMap.get(a.doctor_id);
+    return {
+      id: a.id,
+      appointment_code: a.appointment_code,
+      appointment_date: a.appointment_date,
+      appointment_time: a.appointment_time,
+      status: a.status,
+      reason: a.reason,
+      patient_name: p ? `${p.first_name} ${p.last_name}` : null,
+      doctor_name: d ? `${d.first_name} ${d.last_name}` : null,
+      department_name: a.department_id ? deptMap.get(a.department_id) || null : null,
+    };
+  });
+
+  const pharmacyAlertItems = meds
+    .filter(
+      (m) =>
+        Number(m.stock_quantity) <= Number(m.reorder_level) ||
+        String(m.expiry_date).slice(0, 10) <= soon
+    )
+    .sort((a, b) => Number(a.stock_quantity) - Number(b.stock_quantity))
+    .slice(0, 6)
+    .map((m) => ({
+      id: m.id,
+      medicine_code: m.medicine_code,
+      name: m.name,
+      stock_quantity: m.stock_quantity,
+      reorder_level: m.reorder_level,
+      expiry_date: m.expiry_date,
+      unit: m.unit,
+    }));
+
   return {
-    patients: patientCounts[0] || { total_patients: 0, inpatient_count: 0, outpatient_count: 0 },
-    appointments: todayAppointments[0] || { total_today: 0, scheduled_today: 0, checked_in_today: 0, completed_today: 0 },
-    revenue: revenueSummary[0] || { total_billed: 0, total_collected: 0, total_pending: 0 },
-    laboratory: labRequests[0] || { total_requests: 0, pending_requests: 0, completed_requests: 0 },
-    pharmacy: pharmacyAlerts[0] || { low_stock_count: 0, expiring_soon_count: 0 },
+    patients: {
+      total_patients: patients.length,
+      inpatient_count: patients.filter((p) => p.patient_type === 'Inpatient').length,
+      outpatient_count: patients.filter((p) => p.patient_type === 'Outpatient').length,
+    },
+    appointments: {
+      total_today: todayApts.length,
+      scheduled_today: todayApts.filter((a) => a.status === 'Scheduled').length,
+      checked_in_today: todayApts.filter((a) => a.status === 'Checked In').length,
+      completed_today: todayApts.filter((a) => a.status === 'Completed').length,
+    },
+    revenue: {
+      total_billed: Number(totalBilled.toFixed(2)),
+      total_collected: Number(totalCollected.toFixed(2)),
+      total_pending: Number((totalBilled - totalCollected).toFixed(2)),
+    },
+    laboratory: {
+      total_requests: labs.length,
+      pending_requests: labs.filter((l) =>
+        ['Requested', 'Sample Collected', 'In Progress'].includes(l.report_status)
+      ).length,
+      completed_requests: labs.filter((l) => l.report_status === 'Completed').length,
+    },
+    pharmacy: {
+      low_stock_count: lowStock.length,
+      expiring_soon_count: expiringSoon.length,
+    },
     recentAppointments,
-    pharmacyAlertItems: lowStockItems,
+    pharmacyAlertItems,
   };
 }
 
 async function getPatientReport() {
-  const [byType, byGender, byBloodGroup, recent] = await Promise.all([
-    query('SELECT patient_type, COUNT(*) AS count FROM dbo.patients WHERE is_active = 1 GROUP BY patient_type'),
-    query('SELECT gender, COUNT(*) AS count FROM dbo.patients WHERE is_active = 1 GROUP BY gender'),
-    query("SELECT COALESCE(blood_group, 'Unknown') AS blood_group, COUNT(*) AS count FROM dbo.patients WHERE is_active = 1 GROUP BY COALESCE(blood_group, 'Unknown')"),
-    query('SELECT TOP (20) id, patient_code, first_name, last_name, gender, patient_type, blood_group, created_at FROM dbo.patients WHERE is_active = 1 ORDER BY created_at DESC'),
-  ]);
-  return { byType, byGender, byBloodGroup, recent };
+  const patientsCol = await getCollection('patients');
+  const patients = await patientsCol.find({ is_active: true }).sort({ created_at: -1 }).toArray();
+
+  return {
+    byType: countBy(patients, (p) => p.patient_type).map(([patient_type, count]) => ({
+      patient_type,
+      count,
+    })),
+    byGender: countBy(patients, (p) => p.gender).map(([gender, count]) => ({ gender, count })),
+    byBloodGroup: countBy(patients, (p) => p.blood_group || 'Unknown').map(
+      ([blood_group, count]) => ({ blood_group, count })
+    ),
+    recent: patients.slice(0, 20).map((p) => ({
+      id: p.id,
+      patient_code: p.patient_code,
+      first_name: p.first_name,
+      last_name: p.last_name,
+      gender: p.gender,
+      patient_type: p.patient_type,
+      blood_group: p.blood_group,
+      created_at: p.created_at,
+    })),
+  };
 }
 
 async function getAppointmentReport() {
-  const [byStatus, byDepartment] = await Promise.all([
-    query('SELECT status, COUNT(*) AS count FROM dbo.appointments GROUP BY status'),
-    query(`
-      SELECT COALESCE(dep.name, 'Unassigned') AS department_name, COUNT(*) AS count
-      FROM dbo.appointments a
-      LEFT JOIN dbo.departments dep ON dep.id = a.department_id
-      GROUP BY COALESCE(dep.name, 'Unassigned')
-    `),
+  const [aptsCol, deptsCol] = await Promise.all([
+    getCollection('appointments'),
+    getCollection('departments'),
   ]);
-  return { byStatus, byDepartment };
+  const [apts, depts] = await Promise.all([
+    aptsCol.find({}).toArray(),
+    deptsCol.find({}).toArray(),
+  ]);
+  const deptMap = new Map(depts.map((d) => [d.id, d.name]));
+
+  return {
+    byStatus: countBy(apts, (a) => a.status).map(([status, count]) => ({ status, count })),
+    byDepartment: countBy(apts, (a) => deptMap.get(a.department_id) || 'Unassigned').map(
+      ([department_name, count]) => ({ department_name, count })
+    ),
+  };
 }
 
 async function getRevenueReport() {
-  const [summary, byMethod, byItemType, invoices] = await Promise.all([
-    query(`
-      SELECT
-        COUNT(*) AS invoice_count,
-        COALESCE(SUM(total_amount), 0) AS total_billed,
-        COALESCE(SUM(paid_amount), 0) AS total_collected,
-        COALESCE(SUM(total_amount - paid_amount), 0) AS total_outstanding
-      FROM dbo.bills
-    `),
-    query('SELECT payment_method, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM dbo.payments GROUP BY payment_method'),
-    query('SELECT item_type, COUNT(*) AS count, COALESCE(SUM(line_total), 0) AS total FROM dbo.bill_items GROUP BY item_type'),
-    query(`
-      SELECT TOP (20) b.invoice_number, b.bill_date, b.total_amount, b.paid_amount, b.payment_status,
-             CONCAT(p.first_name, ' ', p.last_name) AS patient_name
-      FROM dbo.bills b JOIN dbo.patients p ON p.id = b.patient_id
-      ORDER BY b.bill_date DESC
-    `),
+  const [billsCol, paymentsCol, itemsCol, patientsCol] = await Promise.all([
+    getCollection('bills'),
+    getCollection('payments'),
+    getCollection('bill_items'),
+    getCollection('patients'),
   ]);
-  return { summary: summary[0], byMethod, byItemType, invoices };
+  const [bills, payments, items, patients] = await Promise.all([
+    billsCol.find({}).sort({ bill_date: -1 }).toArray(),
+    paymentsCol.find({}).toArray(),
+    itemsCol.find({}).toArray(),
+    patientsCol.find({}).toArray(),
+  ]);
+  const pMap = new Map(patients.map((p) => [p.id, `${p.first_name} ${p.last_name}`]));
+
+  const totalBilled = bills.reduce((s, b) => s + Number(b.total_amount || 0), 0);
+  const totalCollected = bills.reduce((s, b) => s + Number(b.paid_amount || 0), 0);
+
+  const methodMap = new Map();
+  for (const py of payments) {
+    const entry = methodMap.get(py.payment_method) || { count: 0, total: 0 };
+    entry.count += 1;
+    entry.total += Number(py.amount || 0);
+    methodMap.set(py.payment_method, entry);
+  }
+
+  const itemTypeMap = new Map();
+  for (const it of items) {
+    const entry = itemTypeMap.get(it.item_type) || { count: 0, total: 0 };
+    entry.count += 1;
+    entry.total += Number(it.line_total || 0);
+    itemTypeMap.set(it.item_type, entry);
+  }
+
+  return {
+    summary: {
+      invoice_count: bills.length,
+      total_billed: Number(totalBilled.toFixed(2)),
+      total_collected: Number(totalCollected.toFixed(2)),
+      total_outstanding: Number((totalBilled - totalCollected).toFixed(2)),
+    },
+    byMethod: Array.from(methodMap.entries()).map(([payment_method, val]) => ({
+      payment_method,
+      count: val.count,
+      total: Number(val.total.toFixed(2)),
+    })),
+    byItemType: Array.from(itemTypeMap.entries()).map(([item_type, val]) => ({
+      item_type,
+      count: val.count,
+      total: Number(val.total.toFixed(2)),
+    })),
+    invoices: bills.slice(0, 20).map((b) => ({
+      invoice_number: b.invoice_number,
+      bill_date: b.bill_date,
+      total_amount: b.total_amount,
+      paid_amount: b.paid_amount,
+      payment_status: b.payment_status,
+      patient_name: pMap.get(b.patient_id) || null,
+    })),
+  };
 }
 
 async function getPharmacyReport() {
-  const [summary, byCategory, expiring, lowStock] = await Promise.all([
-    query(`
-      SELECT
-        COUNT(*) AS total_items,
-        COALESCE(SUM(stock_quantity), 0) AS total_units,
-        COALESCE(SUM(stock_quantity * unit_price), 0) AS inventory_value
-      FROM dbo.medicines WHERE is_active = 1
-    `),
-    query(`
-      SELECT category, COUNT(*) AS item_count, SUM(stock_quantity) AS total_units,
-             SUM(stock_quantity * unit_price) AS category_value
-      FROM dbo.medicines WHERE is_active = 1 GROUP BY category
-    `),
-    query(`
-      SELECT medicine_code, name, batch_number, stock_quantity, expiry_date
-      FROM dbo.medicines
-      WHERE is_active = 1 AND expiry_date <= DATEADD(DAY, 45, CAST(GETDATE() AS DATE))
-      ORDER BY expiry_date ASC
-    `),
-    query(`
-      SELECT medicine_code, name, category, stock_quantity, reorder_level
-      FROM dbo.medicines WHERE is_active = 1 AND stock_quantity <= reorder_level
-      ORDER BY stock_quantity ASC
-    `),
-  ]);
-  return { summary: summary[0], byCategory, expiring, lowStock };
+  const medsCol = await getCollection('medicines');
+  const meds = await medsCol.find({ is_active: true }).toArray();
+  const limitDate = addDaysISO(45);
+
+  const totalUnits = meds.reduce((s, m) => s + Number(m.stock_quantity || 0), 0);
+  const inventoryValue = meds.reduce(
+    (s, m) => s + Number(m.stock_quantity || 0) * Number(m.unit_price || 0),
+    0
+  );
+
+  const catMap = new Map();
+  for (const m of meds) {
+    const entry = catMap.get(m.category) || { item_count: 0, total_units: 0, category_value: 0 };
+    entry.item_count += 1;
+    entry.total_units += Number(m.stock_quantity || 0);
+    entry.category_value += Number(m.stock_quantity || 0) * Number(m.unit_price || 0);
+    catMap.set(m.category, entry);
+  }
+
+  return {
+    summary: {
+      total_items: meds.length,
+      total_units: totalUnits,
+      inventory_value: Number(inventoryValue.toFixed(2)),
+    },
+    byCategory: Array.from(catMap.entries()).map(([category, val]) => ({
+      category,
+      item_count: val.item_count,
+      total_units: val.total_units,
+      category_value: Number(val.category_value.toFixed(2)),
+    })),
+    expiring: meds
+      .filter((m) => String(m.expiry_date).slice(0, 10) <= limitDate)
+      .sort((a, b) => String(a.expiry_date).localeCompare(String(b.expiry_date)))
+      .map((m) => ({
+        medicine_code: m.medicine_code,
+        name: m.name,
+        batch_number: m.batch_number,
+        stock_quantity: m.stock_quantity,
+        expiry_date: m.expiry_date,
+      })),
+    lowStock: meds
+      .filter((m) => Number(m.stock_quantity) <= Number(m.reorder_level))
+      .sort((a, b) => Number(a.stock_quantity) - Number(b.stock_quantity))
+      .map((m) => ({
+        medicine_code: m.medicine_code,
+        name: m.name,
+        category: m.category,
+        stock_quantity: m.stock_quantity,
+        reorder_level: m.reorder_level,
+      })),
+  };
 }
 
 async function getLaboratoryReport() {
-  return query(`
-    SELECT report_status, category, COUNT(*) AS count, COALESCE(SUM(fee), 0) AS total_fees
-    FROM dbo.laboratory_tests
-    GROUP BY report_status, category
-    ORDER BY report_status
-  `);
+  const labsCol = await getCollection('laboratory_tests');
+  const labs = await labsCol.find({}).toArray();
+  const groupMap = new Map();
+
+  for (const l of labs) {
+    const key = `${l.report_status}||${l.category}`;
+    const entry = groupMap.get(key) || {
+      report_status: l.report_status,
+      category: l.category,
+      count: 0,
+      total_fees: 0,
+    };
+    entry.count += 1;
+    entry.total_fees += Number(l.fee || 0);
+    groupMap.set(key, entry);
+  }
+
+  return Array.from(groupMap.values())
+    .map((g) => ({ ...g, total_fees: Number(g.total_fees.toFixed(2)) }))
+    .sort((a, b) => a.report_status.localeCompare(b.report_status));
 }
 
 async function getStaffReport() {
-  const [byDepartment, byStatus, attendanceSummary] = await Promise.all([
-    query(`
-      SELECT COALESCE(d.name, 'Unassigned') AS department_name, COUNT(*) AS count
-      FROM dbo.employees e LEFT JOIN dbo.departments d ON d.id = e.department_id
-      GROUP BY COALESCE(d.name, 'Unassigned')
-    `),
-    query('SELECT status, COUNT(*) AS count FROM dbo.employees GROUP BY status'),
-    query('SELECT status, COUNT(*) AS count FROM dbo.attendance WHERE attendance_date = CAST(GETDATE() AS DATE) GROUP BY status'),
+  const today = todayISO();
+  const [empCol, deptsCol, attCol] = await Promise.all([
+    getCollection('employees'),
+    getCollection('departments'),
+    getCollection('attendance'),
   ]);
-  return { byDepartment, byStatus, attendanceSummary };
+  const [emps, depts, att] = await Promise.all([
+    empCol.find({}).toArray(),
+    deptsCol.find({}).toArray(),
+    attCol.find({ attendance_date: today }).toArray(),
+  ]);
+  const deptMap = new Map(depts.map((d) => [d.id, d.name]));
+
+  return {
+    byDepartment: countBy(emps, (e) => deptMap.get(e.department_id) || 'Unassigned').map(
+      ([department_name, count]) => ({ department_name, count })
+    ),
+    byStatus: countBy(emps, (e) => e.status).map(([status, count]) => ({ status, count })),
+    attendanceSummary: countBy(att, (a) => a.status).map(([status, count]) => ({ status, count })),
+  };
 }
 
 module.exports = {

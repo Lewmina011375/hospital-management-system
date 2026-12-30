@@ -1,119 +1,180 @@
-const { query, insert } = require('../config/database');
+const { getCollection, getNextSequence, stripId, stripIds } = require('../config/database');
+
+async function enrichUsers(users) {
+  if (!users.length) return [];
+  const [rolesCol, deptsCol] = await Promise.all([
+    getCollection('roles'),
+    getCollection('departments'),
+  ]);
+  const [roles, depts] = await Promise.all([
+    rolesCol.find({}).toArray(),
+    deptsCol.find({}).toArray(),
+  ]);
+  const roleMap = new Map(roles.map((r) => [r.id, r.name]));
+  const deptMap = new Map(depts.map((d) => [d.id, d.name]));
+
+  return users.map((u) => {
+    const clean = stripId(u);
+    return {
+      ...clean,
+      role_name: roleMap.get(clean.role_id) || null,
+      department_name: clean.department_id ? deptMap.get(clean.department_id) || null : null,
+    };
+  });
+}
+
+function omitPassword(user) {
+  if (!user) return null;
+  const { password_hash, reset_token, reset_token_expires_at, ...safe } = user;
+  return safe;
+}
 
 async function findById(id) {
-  const rows = await query(
-    `SELECT TOP (1) u.id, u.username, u.email, u.full_name, u.phone, u.role_id,
-            r.name AS role_name, u.department_id, d.name AS department_name,
-            u.is_active, u.last_login_at, u.created_at
-     FROM dbo.users u
-     JOIN dbo.roles r ON r.id = u.role_id
-     LEFT JOIN dbo.departments d ON d.id = u.department_id
-     WHERE u.id = ?`,
-    [Number(id)]
-  );
-  return rows[0] || null;
+  const usersCol = await getCollection('users');
+  const doc = await usersCol.findOne({ id: Number(id) });
+  if (!doc) return null;
+  const [enriched] = await enrichUsers([doc]);
+  return omitPassword(enriched);
 }
 
 async function findByUsernameOrEmail(identifier) {
-  const rows = await query(
-    `SELECT TOP (1) u.*, r.name AS role_name, d.name AS department_name
-     FROM dbo.users u
-     JOIN dbo.roles r ON r.id = u.role_id
-     LEFT JOIN dbo.departments d ON d.id = u.department_id
-     WHERE u.username = ? OR u.email = ?`,
-    [identifier, identifier]
-  );
-  return rows[0] || null;
+  const usersCol = await getCollection('users');
+  const doc = await usersCol.findOne({
+    $or: [{ username: identifier }, { email: identifier }],
+  });
+  if (!doc) return null;
+  const [enriched] = await enrichUsers([doc]);
+  return enriched;
 }
 
 async function findAll() {
-  return query(
-    `SELECT u.id, u.username, u.email, u.full_name, u.phone, u.role_id,
-            r.name AS role_name, u.department_id, d.name AS department_name,
-            u.is_active, u.last_login_at, u.created_at
-     FROM dbo.users u
-     JOIN dbo.roles r ON r.id = u.role_id
-     LEFT JOIN dbo.departments d ON d.id = u.department_id
-     ORDER BY u.id DESC`
-  );
+  const usersCol = await getCollection('users');
+  const docs = await usersCol.find({}).sort({ id: -1 }).toArray();
+  const enriched = await enrichUsers(docs);
+  return enriched.map(omitPassword);
 }
 
 async function getRoles() {
-  return query('SELECT id, name, description FROM dbo.roles ORDER BY id ASC');
+  const rolesCol = await getCollection('roles');
+  const docs = await rolesCol.find({}).sort({ id: 1 }).toArray();
+  return stripIds(docs).map(({ id, name, description }) => ({ id, name, description }));
 }
 
 async function create(data) {
-  const id = await insert(
-    `INSERT INTO dbo.users (username, email, password_hash, full_name, phone, role_id, department_id)
-     OUTPUT INSERTED.id
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [
-      data.username,
-      data.email,
-      data.password_hash,
-      data.full_name,
-      data.phone || null,
-      Number(data.role_id),
-      data.department_id ? Number(data.department_id) : null,
-    ]
-  );
+  const usersCol = await getCollection('users');
+  const id = await getNextSequence('users');
+  const now = new Date();
+  await usersCol.insertOne({
+    id,
+    username: data.username,
+    email: data.email,
+    password_hash: data.password_hash,
+    full_name: data.full_name,
+    phone: data.phone || null,
+    role_id: Number(data.role_id),
+    department_id: data.department_id ? Number(data.department_id) : null,
+    is_active: true,
+    last_login_at: null,
+    reset_token: null,
+    reset_token_expires_at: null,
+    created_at: now,
+    updated_at: now,
+  });
   return findById(id);
 }
 
 async function updateLastLogin(id) {
-  return query('UPDATE dbo.users SET last_login_at = SYSDATETIME(), updated_at = SYSDATETIME() WHERE id = ?', [Number(id)]);
+  const usersCol = await getCollection('users');
+  const now = new Date();
+  return usersCol.updateOne(
+    { id: Number(id) },
+    { $set: { last_login_at: now, updated_at: now } }
+  );
 }
 
 async function updatePassword(id, passwordHash) {
-  return query(
-    'UPDATE dbo.users SET password_hash = ?, reset_token = NULL, reset_token_expires_at = NULL, updated_at = SYSDATETIME() WHERE id = ?',
-    [passwordHash, Number(id)]
+  const usersCol = await getCollection('users');
+  return usersCol.updateOne(
+    { id: Number(id) },
+    {
+      $set: {
+        password_hash: passwordHash,
+        reset_token: null,
+        reset_token_expires_at: null,
+        updated_at: new Date(),
+      },
+    }
   );
 }
 
 async function setResetToken(id, token, expiresAt) {
-  return query(
-    'UPDATE dbo.users SET reset_token = ?, reset_token_expires_at = ?, updated_at = SYSDATETIME() WHERE id = ?',
-    [token, expiresAt, Number(id)]
+  const usersCol = await getCollection('users');
+  return usersCol.updateOne(
+    { id: Number(id) },
+    {
+      $set: {
+        reset_token: token,
+        reset_token_expires_at: expiresAt,
+        updated_at: new Date(),
+      },
+    }
   );
 }
 
 async function findByResetToken(token) {
-  const rows = await query(
-    `SELECT TOP (1) * FROM dbo.users
-     WHERE reset_token = ? AND reset_token_expires_at > SYSDATETIME()`,
-    [token]
-  );
-  return rows[0] || null;
+  const usersCol = await getCollection('users');
+  const doc = await usersCol.findOne({
+    reset_token: token,
+    reset_token_expires_at: { $gt: new Date() },
+  });
+  return stripId(doc);
 }
 
-async function logAudit({ userId = null, action, entityType, entityId = null, details = null, ipAddress = null }) {
+async function logAudit({
+  userId = null,
+  action,
+  entityType,
+  entityId = null,
+  details = null,
+  ipAddress = null,
+}) {
   try {
-    await query(
-      `INSERT INTO dbo.audit_logs (user_id, action, entity_type, entity_id, details, ip_address)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [
-        userId ? Number(userId) : null,
-        action,
-        entityType,
-        entityId ? String(entityId) : null,
-        details ? JSON.stringify(details) : null,
-        ipAddress,
-      ]
-    );
+    const auditCol = await getCollection('audit_logs');
+    const id = await getNextSequence('audit_logs');
+    await auditCol.insertOne({
+      id,
+      user_id: userId ? Number(userId) : null,
+      action,
+      entity_type: entityType,
+      entity_id: entityId !== null && entityId !== undefined ? String(entityId) : null,
+      details: details || null,
+      ip_address: ipAddress || null,
+      created_at: new Date(),
+    });
   } catch (err) {
     console.warn('[AuditLog] Failed to write audit log:', err.message);
   }
 }
 
 async function getAuditLogs(limit = 50) {
-  return query(
-    `SELECT TOP (?) a.*, u.username, u.full_name
-     FROM dbo.audit_logs a
-     LEFT JOIN dbo.users u ON u.id = a.user_id
-     ORDER BY a.created_at DESC`,
-    [Number(limit)]
-  );
+  const [auditCol, usersCol] = await Promise.all([
+    getCollection('audit_logs'),
+    getCollection('users'),
+  ]);
+  const [logs, users] = await Promise.all([
+    auditCol.find({}).sort({ created_at: -1 }).limit(Number(limit)).toArray(),
+    usersCol.find({}, { projection: { id: 1, username: 1, full_name: 1 } }).toArray(),
+  ]);
+  const userMap = new Map(users.map((u) => [u.id, u]));
+  return logs.map((log) => {
+    const clean = stripId(log);
+    const user = clean.user_id ? userMap.get(clean.user_id) : null;
+    return {
+      ...clean,
+      username: user?.username || null,
+      full_name: user?.full_name || null,
+    };
+  });
 }
 
 module.exports = {

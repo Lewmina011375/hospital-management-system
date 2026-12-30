@@ -1,21 +1,31 @@
-const { query, insert } = require('../config/database');
+const { getCollection, getNextSequence, stripId, stripIds } = require('../config/database');
 
 async function findAll() {
-  return query('SELECT * FROM dbo.departments WHERE is_active = 1 ORDER BY name ASC');
+  const col = await getCollection('departments');
+  const docs = await col.find({ is_active: true }).sort({ name: 1 }).toArray();
+  return stripIds(docs);
 }
 
 async function findById(id) {
-  const rows = await query('SELECT TOP (1) * FROM dbo.departments WHERE id = ?', [Number(id)]);
-  return rows[0] || null;
+  const col = await getCollection('departments');
+  const doc = await col.findOne({ id: Number(id) });
+  return stripId(doc);
 }
 
 async function create(data) {
-  const id = await insert(
-    `INSERT INTO dbo.departments (name, code, description, phone)
-     OUTPUT INSERTED.id
-     VALUES (?, ?, ?, ?)`,
-    [data.name, data.code.toUpperCase(), data.description || null, data.phone || null]
-  );
+  const col = await getCollection('departments');
+  const id = await getNextSequence('departments');
+  const now = new Date();
+  await col.insertOne({
+    id,
+    name: data.name,
+    code: data.code.toUpperCase(),
+    description: data.description || null,
+    phone: data.phone || null,
+    is_active: true,
+    created_at: now,
+    updated_at: now,
+  });
   return findById(id);
 }
 

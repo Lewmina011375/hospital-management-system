@@ -5,10 +5,10 @@ const { testConnection } = require('./config/database');
 async function startServer() {
   try {
     await testConnection();
-    console.log('[HMS] Connected to Microsoft SQL Server database:', env.db.database);
+    console.log('[HMS] Connected to MongoDB database:', env.db.name);
   } catch (err) {
-    console.warn('[HMS] Warning: Could not connect to SQL Server at startup:', err.message);
-    console.warn('[HMS] API will start, but database routes require a running SQL Server instance.');
+    console.warn('[HMS] Warning: Could not connect to MongoDB at startup:', err.message);
+    console.warn('[HMS] API will start, but database routes require a valid MONGODB_URI.');
   }
 
   app.listen(env.port, () => {

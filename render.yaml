@@ -15,24 +15,10 @@ services:
         value: 5000
       - key: CLIENT_URL
         sync: false
-      - key: DB_HOST
+      - key: MONGODB_URI
         sync: false
-      - key: DB_PORT
-        value: 1433
-      - key: DB_INSTANCE
-        value: ""
-      - key: DB_USER
-        sync: false
-      - key: DB_PASSWORD
-        sync: false
-      - key: DB_NAME
+      - key: MONGODB_DB_NAME
         value: hospitalDB
-      - key: DB_ENCRYPT
-        value: true
-      - key: DB_TRUST_SERVER_CERTIFICATE
-        value: false
-      - key: DB_CONNECTION_LIMIT
-        value: 10
       - key: JWT_SECRET
         generateValue: true
       - key: JWT_EXPIRES_IN

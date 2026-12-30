@@ -1,137 +1,155 @@
-const { query, insert } = require('../config/database');
+const {
+  getCollection,
+  getNextSequence,
+  stripId,
+  stripIds,
+  regexContains,
+} = require('../config/database');
+
+const DAY_ORDER = {
+  Monday: 1,
+  Tuesday: 2,
+  Wednesday: 3,
+  Thursday: 4,
+  Friday: 5,
+  Saturday: 6,
+  Sunday: 7,
+};
 
 async function findAll({ search = '', departmentId = '', status = '' } = {}) {
-  let sql = `
-    SELECT d.*, dep.name AS department_name
-    FROM dbo.doctors d
-    LEFT JOIN dbo.departments dep ON dep.id = d.department_id
-    WHERE 1=1
-  `;
-  const params = [];
+  const [doctorsCol, deptsCol] = await Promise.all([
+    getCollection('doctors'),
+    getCollection('departments'),
+  ]);
 
+  const filter = {};
   if (search) {
-    const like = `%${search}%`;
-    sql += ' AND (d.first_name LIKE ? OR d.last_name LIKE ? OR d.specialization LIKE ? OR d.doctor_code LIKE ?)';
-    params.push(like, like, like, like);
+    const rx = regexContains(search);
+    filter.$or = [
+      { first_name: rx },
+      { last_name: rx },
+      { specialization: rx },
+      { doctor_code: rx },
+    ];
   }
-  if (departmentId) {
-    sql += ' AND d.department_id = ?';
-    params.push(Number(departmentId));
-  }
-  if (status) {
-    sql += ' AND d.status = ?';
-    params.push(status);
-  }
+  if (departmentId) filter.department_id = Number(departmentId);
+  if (status) filter.status = status;
 
-  sql += ' ORDER BY d.first_name ASC, d.last_name ASC';
-  return query(sql, params);
+  const [doctors, depts] = await Promise.all([
+    doctorsCol.find(filter).sort({ first_name: 1, last_name: 1 }).toArray(),
+    deptsCol.find({}).toArray(),
+  ]);
+  const deptMap = new Map(depts.map((d) => [d.id, d.name]));
+
+  return doctors.map((d) => {
+    const clean = stripId(d);
+    return {
+      ...clean,
+      department_name: clean.department_id ? deptMap.get(clean.department_id) || null : null,
+    };
+  });
 }
 
 async function getSchedules(doctorId) {
-  return query(
-    `SELECT * FROM dbo.doctor_schedules
-     WHERE doctor_id = ?
-     ORDER BY CASE day_of_week
-       WHEN 'Monday' THEN 1
-       WHEN 'Tuesday' THEN 2
-       WHEN 'Wednesday' THEN 3
-       WHEN 'Thursday' THEN 4
-       WHEN 'Friday' THEN 5
-       WHEN 'Saturday' THEN 6
-       WHEN 'Sunday' THEN 7
-     END, start_time`,
-    [Number(doctorId)]
-  );
+  const col = await getCollection('doctor_schedules');
+  const docs = await col.find({ doctor_id: Number(doctorId) }).toArray();
+  return stripIds(docs).sort((a, b) => {
+    const diff = (DAY_ORDER[a.day_of_week] || 99) - (DAY_ORDER[b.day_of_week] || 99);
+    if (diff !== 0) return diff;
+    return String(a.start_time).localeCompare(String(b.start_time));
+  });
 }
 
 async function findById(id) {
-  const rows = await query(
-    `SELECT TOP (1) d.*, dep.name AS department_name
-     FROM dbo.doctors d
-     LEFT JOIN dbo.departments dep ON dep.id = d.department_id
-     WHERE d.id = ?`,
-    [Number(id)]
-  );
-  if (!rows[0]) return null;
-  const schedules = await getSchedules(id);
-  return { ...rows[0], schedules };
+  const [doctorsCol, deptsCol] = await Promise.all([
+    getCollection('doctors'),
+    getCollection('departments'),
+  ]);
+  const doc = await doctorsCol.findOne({ id: Number(id) });
+  if (!doc) return null;
+  const clean = stripId(doc);
+  const [dept, schedules] = await Promise.all([
+    clean.department_id ? deptsCol.findOne({ id: clean.department_id }) : null,
+    getSchedules(clean.id),
+  ]);
+  return {
+    ...clean,
+    department_name: dept?.name || null,
+    schedules,
+  };
 }
 
 async function create(data) {
+  const doctorsCol = await getCollection('doctors');
+  const id = await getNextSequence('doctors');
   const code = data.doctor_code || `DOC-${Math.floor(1000 + Math.random() * 8999)}`;
-  const id = await insert(
-    `INSERT INTO dbo.doctors (
-      doctor_code, user_id, first_name, last_name, specialization, qualification,
-      license_number, department_id, phone, email, consultation_fee, years_experience, status
-    )
-    OUTPUT INSERTED.id
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      code,
-      data.user_id ? Number(data.user_id) : null,
-      data.first_name.trim(),
-      data.last_name.trim(),
-      data.specialization.trim(),
-      data.qualification || null,
-      data.license_number.trim(),
-      data.department_id ? Number(data.department_id) : null,
-      data.phone.trim(),
-      data.email.trim(),
-      Number(data.consultation_fee || 0),
-      Number(data.years_experience || 0),
-      data.status || 'Active',
-    ]
-  );
+  const now = new Date();
+
+  await doctorsCol.insertOne({
+    id,
+    doctor_code: code,
+    user_id: data.user_id ? Number(data.user_id) : null,
+    first_name: data.first_name.trim(),
+    last_name: data.last_name.trim(),
+    specialization: data.specialization.trim(),
+    qualification: data.qualification || null,
+    license_number: data.license_number.trim(),
+    department_id: data.department_id ? Number(data.department_id) : null,
+    phone: data.phone.trim(),
+    email: data.email.trim(),
+    consultation_fee: Number(data.consultation_fee || 0),
+    years_experience: Number(data.years_experience || 0),
+    status: data.status || 'Active',
+    created_at: now,
+    updated_at: now,
+  });
   return findById(id);
 }
 
 async function update(id, data) {
-  const fields = [
+  const allowed = [
     'first_name', 'last_name', 'specialization', 'qualification',
     'license_number', 'department_id', 'phone', 'email',
     'consultation_fee', 'years_experience', 'status',
   ];
-  const updates = [];
-  const params = [];
-
-  for (const field of fields) {
+  const updates = {};
+  for (const field of allowed) {
     if (Object.prototype.hasOwnProperty.call(data, field)) {
-      updates.push(`${field} = ?`);
-      params.push(data[field] === '' ? null : data[field]);
+      let val = data[field] === '' ? null : data[field];
+      if (field === 'department_id' && val !== null) val = Number(val);
+      if ((field === 'consultation_fee' || field === 'years_experience') && val !== null) {
+        val = Number(val);
+      }
+      updates[field] = val;
     }
   }
-
-  if (updates.length === 0) return findById(id);
-  updates.push('updated_at = SYSDATETIME()');
-  params.push(Number(id));
-  await query(`UPDATE dbo.doctors SET ${updates.join(', ')} WHERE id = ?`, params);
+  if (Object.keys(updates).length === 0) return findById(id);
+  updates.updated_at = new Date();
+  const doctorsCol = await getCollection('doctors');
+  await doctorsCol.updateOne({ id: Number(id) }, { $set: updates });
   return findById(id);
 }
 
 async function addSchedule(doctorId, data) {
-  const id = await insert(
-    `INSERT INTO dbo.doctor_schedules (doctor_id, day_of_week, start_time, end_time, max_patients, room_number, is_available)
-     OUTPUT INSERTED.id
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [
-      Number(doctorId),
-      data.day_of_week,
-      data.start_time,
-      data.end_time,
-      Number(data.max_patients || 20),
-      data.room_number || null,
-      data.is_available === false ? 0 : 1,
-    ]
-  );
-  const rows = await query('SELECT * FROM dbo.doctor_schedules WHERE id = ?', [id]);
-  return rows[0];
+  const col = await getCollection('doctor_schedules');
+  const id = await getNextSequence('doctor_schedules');
+  const schedule = {
+    id,
+    doctor_id: Number(doctorId),
+    day_of_week: data.day_of_week,
+    start_time: data.start_time,
+    end_time: data.end_time,
+    max_patients: Number(data.max_patients || 20),
+    room_number: data.room_number || null,
+    is_available: data.is_available === false ? false : true,
+  };
+  await col.insertOne(schedule);
+  return schedule;
 }
 
 async function deleteSchedule(scheduleId, doctorId) {
-  return query('DELETE FROM dbo.doctor_schedules WHERE id = ? AND doctor_id = ?', [
-    Number(scheduleId),
-    Number(doctorId),
-  ]);
+  const col = await getCollection('doctor_schedules');
+  return col.deleteOne({ id: Number(scheduleId), doctor_id: Number(doctorId) });
 }
 
 module.exports = {

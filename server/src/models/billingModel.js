@@ -1,58 +1,80 @@
-const { query, insert } = require('../config/database');
+const {
+  getCollection,
+  getNextSequence,
+  stripId,
+  stripIds,
+  todayISO,
+} = require('../config/database');
 
 async function findAllBills({ status = '', patientId = '' } = {}) {
-  let sql = `
-    SELECT b.*,
-           CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
-           p.patient_code,
-           p.phone AS patient_phone
-    FROM dbo.bills b
-    JOIN dbo.patients p ON p.id = b.patient_id
-    WHERE 1=1
-  `;
-  const params = [];
+  const [billsCol, patientsCol] = await Promise.all([
+    getCollection('bills'),
+    getCollection('patients'),
+  ]);
+  const filter = {};
+  if (status) filter.payment_status = status;
+  if (patientId) filter.patient_id = Number(patientId);
 
-  if (status) {
-    sql += ' AND b.payment_status = ?';
-    params.push(status);
-  }
-  if (patientId) {
-    sql += ' AND b.patient_id = ?';
-    params.push(Number(patientId));
-  }
+  const [bills, patients] = await Promise.all([
+    billsCol.find(filter).sort({ created_at: -1 }).toArray(),
+    patientsCol.find({}).toArray(),
+  ]);
+  const pMap = new Map(patients.map((p) => [p.id, p]));
 
-  sql += ' ORDER BY b.created_at DESC';
-  return query(sql, params);
+  return bills.map((b) => {
+    const clean = stripId(b);
+    const p = pMap.get(clean.patient_id);
+    return {
+      ...clean,
+      patient_name: p ? `${p.first_name} ${p.last_name}` : null,
+      patient_code: p?.patient_code || null,
+      patient_phone: p?.phone || null,
+    };
+  });
 }
 
 async function findBillById(id) {
-  const rows = await query(
-    `SELECT TOP (1) b.*,
-            CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
-            p.patient_code,
-            p.phone AS patient_phone,
-            p.address AS patient_address
-     FROM dbo.bills b
-     JOIN dbo.patients p ON p.id = b.patient_id
-     WHERE b.id = ?`,
-    [Number(id)]
-  );
-  if (!rows[0]) return null;
+  const [billsCol, itemsCol, paymentsCol, patientsCol, usersCol] = await Promise.all([
+    getCollection('bills'),
+    getCollection('bill_items'),
+    getCollection('payments'),
+    getCollection('patients'),
+    getCollection('users'),
+  ]);
+  const doc = await billsCol.findOne({ id: Number(id) });
+  if (!doc) return null;
+  const clean = stripId(doc);
 
-  const items = await query('SELECT * FROM dbo.bill_items WHERE bill_id = ? ORDER BY id ASC', [Number(id)]);
-  const payments = await query(
-    `SELECT py.*, u.full_name AS received_by_name
-     FROM dbo.payments py
-     LEFT JOIN dbo.users u ON u.id = py.received_by
-     WHERE py.bill_id = ?
-     ORDER BY py.payment_date DESC`,
-    [Number(id)]
-  );
+  const [p, items, payments, users] = await Promise.all([
+    patientsCol.findOne({ id: clean.patient_id }),
+    itemsCol.find({ bill_id: clean.id }).sort({ id: 1 }).toArray(),
+    paymentsCol.find({ bill_id: clean.id }).sort({ payment_date: -1 }).toArray(),
+    usersCol.find({}, { projection: { id: 1, full_name: 1 } }).toArray(),
+  ]);
+  const userMap = new Map(users.map((u) => [u.id, u.full_name]));
 
-  return { ...rows[0], items, payments };
+  return {
+    ...clean,
+    patient_name: p ? `${p.first_name} ${p.last_name}` : null,
+    patient_code: p?.patient_code || null,
+    patient_phone: p?.phone || null,
+    patient_address: p?.address || null,
+    items: stripIds(items),
+    payments: payments.map((py) => {
+      const c = stripId(py);
+      return {
+        ...c,
+        received_by_name: c.received_by ? userMap.get(c.received_by) || null : null,
+      };
+    }),
+  };
 }
 
 async function createBill(data, userId) {
+  const [billsCol, itemsCol] = await Promise.all([
+    getCollection('bills'),
+    getCollection('bill_items'),
+  ]);
   const year = new Date().getFullYear();
   const invoiceNumber = `INV-${year}-${Math.floor(1000 + Math.random() * 8999)}`;
 
@@ -64,39 +86,42 @@ async function createBill(data, userId) {
   const taxAmount = Number(data.tax_amount ?? subtotal * 0.05);
   const discountAmount = Number(data.discount_amount || 0);
   const totalAmount = Math.max(0, subtotal + taxAmount - discountAmount);
+  const billId = await getNextSequence('bills');
+  const now = new Date();
 
-  const billId = await insert(
-    `INSERT INTO dbo.bills (
-      invoice_number, patient_id, appointment_id, admission_id,
-      subtotal, tax_amount, discount_amount, total_amount, paid_amount,
-      payment_status, notes, bill_date, due_date, created_by
-    )
-    OUTPUT INSERTED.id
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'Unpaid', ?, ?, ?, ?)`,
-    [
-      invoiceNumber,
-      Number(data.patient_id),
-      data.appointment_id ? Number(data.appointment_id) : null,
-      data.admission_id ? Number(data.admission_id) : null,
-      Number(subtotal.toFixed(2)),
-      Number(taxAmount.toFixed(2)),
-      Number(discountAmount.toFixed(2)),
-      Number(totalAmount.toFixed(2)),
-      data.notes || null,
-      data.bill_date || new Date().toISOString().slice(0, 10),
-      data.due_date || null,
-      userId ? Number(userId) : null,
-    ]
-  );
+  await billsCol.insertOne({
+    id: billId,
+    invoice_number: invoiceNumber,
+    patient_id: Number(data.patient_id),
+    appointment_id: data.appointment_id ? Number(data.appointment_id) : null,
+    admission_id: data.admission_id ? Number(data.admission_id) : null,
+    subtotal: Number(subtotal.toFixed(2)),
+    tax_amount: Number(taxAmount.toFixed(2)),
+    discount_amount: Number(discountAmount.toFixed(2)),
+    total_amount: Number(totalAmount.toFixed(2)),
+    paid_amount: 0,
+    payment_status: 'Unpaid',
+    notes: data.notes || null,
+    bill_date: data.bill_date || todayISO(),
+    due_date: data.due_date || null,
+    created_by: userId ? Number(userId) : null,
+    created_at: now,
+    updated_at: now,
+  });
 
   for (const item of items) {
     const qty = Number(item.quantity || 1);
     const price = Number(item.unit_price || 0);
-    await query(
-      `INSERT INTO dbo.bill_items (bill_id, item_type, description, quantity, unit_price, line_total)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [billId, item.item_type || 'Other', item.description, qty, price, Number((qty * price).toFixed(2))]
-    );
+    const itemId = await getNextSequence('bill_items');
+    await itemsCol.insertOne({
+      id: itemId,
+      bill_id: billId,
+      item_type: item.item_type || 'Other',
+      description: item.description,
+      quantity: qty,
+      unit_price: price,
+      line_total: Number((qty * price).toFixed(2)),
+    });
   }
 
   return findBillById(billId);
@@ -106,56 +131,77 @@ async function recordPayment(billId, data, userId) {
   const bill = await findBillById(billId);
   if (!bill) return null;
 
+  const [billsCol, paymentsCol] = await Promise.all([
+    getCollection('bills'),
+    getCollection('payments'),
+  ]);
   const year = new Date().getFullYear();
   const receiptNumber = `RCP-${year}-${Math.floor(1000 + Math.random() * 8999)}`;
   const amount = Number(data.amount);
+  const payId = await getNextSequence('payments');
 
-  await query(
-    `INSERT INTO dbo.payments (
-      receipt_number, bill_id, patient_id, amount, payment_method, reference_number, received_by, notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      receiptNumber,
-      Number(billId),
-      bill.patient_id,
-      amount,
-      data.payment_method || 'Cash',
-      data.reference_number || null,
-      userId ? Number(userId) : null,
-      data.notes || null,
-    ]
-  );
+  await paymentsCol.insertOne({
+    id: payId,
+    receipt_number: receiptNumber,
+    bill_id: Number(billId),
+    patient_id: bill.patient_id,
+    amount,
+    payment_method: data.payment_method || 'Cash',
+    reference_number: data.reference_number || null,
+    payment_date: new Date(),
+    received_by: userId ? Number(userId) : null,
+    notes: data.notes || null,
+  });
 
   const newPaid = Number(bill.paid_amount) + amount;
   let newStatus = 'Partial';
-  if (newPaid >= Number(bill.total_amount)) {
-    newStatus = 'Paid';
-  } else if (newPaid <= 0) {
-    newStatus = 'Unpaid';
-  }
+  if (newPaid >= Number(bill.total_amount)) newStatus = 'Paid';
+  else if (newPaid <= 0) newStatus = 'Unpaid';
 
-  await query(
-    'UPDATE dbo.bills SET paid_amount = ?, payment_status = ?, updated_at = SYSDATETIME() WHERE id = ?',
-    [Number(newPaid.toFixed(2)), newStatus, Number(billId)]
+  await billsCol.updateOne(
+    { id: Number(billId) },
+    {
+      $set: {
+        paid_amount: Number(newPaid.toFixed(2)),
+        payment_status: newStatus,
+        updated_at: new Date(),
+      },
+    }
   );
 
   return findBillById(billId);
 }
 
 async function findAllPayments() {
-  return query(
-    `SELECT py.*,
-            b.invoice_number,
-            b.total_amount AS bill_total,
-            CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
-            p.patient_code,
-            u.full_name AS received_by_name
-     FROM dbo.payments py
-     JOIN dbo.bills b ON b.id = py.bill_id
-     JOIN dbo.patients p ON p.id = py.patient_id
-     LEFT JOIN dbo.users u ON u.id = py.received_by
-     ORDER BY py.payment_date DESC`
-  );
+  const [paymentsCol, billsCol, patientsCol, usersCol] = await Promise.all([
+    getCollection('payments'),
+    getCollection('bills'),
+    getCollection('patients'),
+    getCollection('users'),
+  ]);
+  const [payments, bills, patients, users] = await Promise.all([
+    paymentsCol.find({}).sort({ payment_date: -1 }).toArray(),
+    billsCol.find({}, { projection: { id: 1, invoice_number: 1, total_amount: 1 } }).toArray(),
+    patientsCol.find({}, { projection: { id: 1, first_name: 1, last_name: 1, patient_code: 1 } }).toArray(),
+    usersCol.find({}, { projection: { id: 1, full_name: 1 } }).toArray(),
+  ]);
+  const bMap = new Map(bills.map((b) => [b.id, b]));
+  const pMap = new Map(patients.map((p) => [p.id, p]));
+  const uMap = new Map(users.map((u) => [u.id, u.full_name]));
+
+  return payments.map((py) => {
+    const clean = stripId(py);
+    const b = bMap.get(clean.bill_id);
+    const p = pMap.get(clean.patient_id);
+    return {
+      ...clean,
+      invoice_number: b?.invoice_number || null,
+      bill_total: b?.total_amount ?? null,
+      patient_name: p ? `${p.first_name} ${p.last_name}` : null,
+      patient_code: p?.patient_code || null,
+      received_by_name: clean.received_by ? uMap.get(clean.received_by) || null : null,
+    };
+  });
 }
 
 module.exports = {

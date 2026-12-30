@@ -7,6 +7,7 @@
     "dev:server": "npm --prefix server run dev",
     "dev:client": "npm --prefix client run dev",
     "start:server": "npm --prefix server start",
+    "seed:mongo": "node database/seed-mongo.js",
     "build:client": "npm --prefix client run build",
     "lint:client": "npm --prefix client run lint",
     "test": "node --test tests/api/api.smoke.test.js tests/integration/app.integration.test.js"

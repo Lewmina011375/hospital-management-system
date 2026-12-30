@@ -17,16 +17,20 @@ function errorHandler(err, req, res, next) {
   let message = err.message || 'Internal server error';
   let errors = err.errors || null;
 
-  // Microsoft SQL Server error numbers
-  if (err.number === 2627 || err.number === 2601) {
+  if (err.code === 11000) {
     statusCode = 409;
     message = 'A record with that unique value already exists.';
-  } else if (err.number === 547) {
-    statusCode = 400;
-    message = 'Referenced related record does not exist or violates a constraint.';
-  } else if (err.code === 'ECONNREFUSED' || err.code === 'ESOCKET' || err.code === 'ELOGIN') {
+  } else if (
+    err.code === 'MONGO_UNAVAILABLE' ||
+    err.name === 'MongoServerSelectionError' ||
+    err.name === 'MongoNetworkError' ||
+    err.name === 'MongoParseError'
+  ) {
     statusCode = 503;
-    message = 'SQL Server connection unavailable. Please check SSMS / SQL Server settings in server/.env.';
+    message =
+      err.code === 'MONGO_UNAVAILABLE'
+        ? err.message
+        : 'MongoDB connection unavailable. Please check MONGODB_URI in server/.env or Vercel settings.';
   }
 
   if (env.nodeEnv !== 'production' && statusCode >= 500) {

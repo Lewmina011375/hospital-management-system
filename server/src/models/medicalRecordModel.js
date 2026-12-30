@@ -1,114 +1,137 @@
-const { query, insert } = require('../config/database');
+const {
+  getCollection,
+  getNextSequence,
+  stripId,
+  stripIds,
+  regexContains,
+} = require('../config/database');
 
 async function findAll({ patientId = '', doctorId = '', search = '' } = {}) {
-  let sql = `
-    SELECT mr.*,
-           CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
-           p.patient_code,
-           CONCAT(d.first_name, ' ', d.last_name) AS doctor_name,
-           d.specialization
-    FROM dbo.medical_records mr
-    JOIN dbo.patients p ON p.id = mr.patient_id
-    JOIN dbo.doctors d ON d.id = mr.doctor_id
-    WHERE 1=1
-  `;
-  const params = [];
+  const [mrCol, rxCol, patientsCol, doctorsCol] = await Promise.all([
+    getCollection('medical_records'),
+    getCollection('prescriptions'),
+    getCollection('patients'),
+    getCollection('doctors'),
+  ]);
 
-  if (patientId) {
-    sql += ' AND mr.patient_id = ?';
-    params.push(Number(patientId));
+  const [records, prescriptions, patients, doctors] = await Promise.all([
+    mrCol.find({}).sort({ visit_date: -1 }).toArray(),
+    rxCol.find({}).sort({ id: 1 }).toArray(),
+    patientsCol.find({}).toArray(),
+    doctorsCol.find({}).toArray(),
+  ]);
+
+  const pMap = new Map(patients.map((p) => [p.id, p]));
+  const dMap = new Map(doctors.map((d) => [d.id, d]));
+  const rxMap = new Map();
+  for (const rx of prescriptions) {
+    const cleanRx = stripId(rx);
+    if (!rxMap.has(cleanRx.medical_record_id)) rxMap.set(cleanRx.medical_record_id, []);
+    rxMap.get(cleanRx.medical_record_id).push(cleanRx);
   }
-  if (doctorId) {
-    sql += ' AND mr.doctor_id = ?';
-    params.push(Number(doctorId));
-  }
+
+  let results = records.map((mr) => {
+    const clean = stripId(mr);
+    const p = pMap.get(clean.patient_id);
+    const d = dMap.get(clean.doctor_id);
+    return {
+      ...clean,
+      patient_name: p ? `${p.first_name} ${p.last_name}` : null,
+      patient_code: p?.patient_code || null,
+      doctor_name: d ? `${d.first_name} ${d.last_name}` : null,
+      specialization: d?.specialization || null,
+      prescriptions: rxMap.get(clean.id) || [],
+    };
+  });
+
+  if (patientId) results = results.filter((r) => r.patient_id === Number(patientId));
+  if (doctorId) results = results.filter((r) => r.doctor_id === Number(doctorId));
   if (search) {
-    const like = `%${search}%`;
-    sql += ' AND (mr.diagnosis LIKE ? OR mr.chief_complaint LIKE ? OR mr.record_code LIKE ? OR p.first_name LIKE ? OR p.last_name LIKE ?)';
-    params.push(like, like, like, like, like);
-  }
-
-  sql += ' ORDER BY mr.visit_date DESC';
-  const records = await query(sql, params);
-
-  for (const record of records) {
-    record.prescriptions = await query(
-      'SELECT * FROM dbo.prescriptions WHERE medical_record_id = ? ORDER BY id ASC',
-      [record.id]
+    const rx = regexContains(search);
+    results = results.filter(
+      (r) =>
+        rx.test(r.diagnosis || '') ||
+        rx.test(r.chief_complaint || '') ||
+        rx.test(r.record_code || '') ||
+        rx.test(r.patient_name || '')
     );
   }
-  return records;
+
+  return results;
 }
 
 async function findById(id) {
-  const rows = await query(
-    `SELECT TOP (1) mr.*,
-            CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
-            p.patient_code,
-            CONCAT(d.first_name, ' ', d.last_name) AS doctor_name
-     FROM dbo.medical_records mr
-     JOIN dbo.patients p ON p.id = mr.patient_id
-     JOIN dbo.doctors d ON d.id = mr.doctor_id
-     WHERE mr.id = ?`,
-    [Number(id)]
-  );
-  if (!rows[0]) return null;
-  const prescriptions = await query(
-    'SELECT * FROM dbo.prescriptions WHERE medical_record_id = ? ORDER BY id ASC',
-    [Number(id)]
-  );
-  return { ...rows[0], prescriptions };
+  const [mrCol, rxCol, patientsCol, doctorsCol] = await Promise.all([
+    getCollection('medical_records'),
+    getCollection('prescriptions'),
+    getCollection('patients'),
+    getCollection('doctors'),
+  ]);
+  const doc = await mrCol.findOne({ id: Number(id) });
+  if (!doc) return null;
+  const clean = stripId(doc);
+  const [p, d, prescriptions] = await Promise.all([
+    patientsCol.findOne({ id: clean.patient_id }),
+    doctorsCol.findOne({ id: clean.doctor_id }),
+    rxCol.find({ medical_record_id: clean.id }).sort({ id: 1 }).toArray(),
+  ]);
+  return {
+    ...clean,
+    patient_name: p ? `${p.first_name} ${p.last_name}` : null,
+    patient_code: p?.patient_code || null,
+    doctor_name: d ? `${d.first_name} ${d.last_name}` : null,
+    prescriptions: stripIds(prescriptions),
+  };
 }
 
 async function create(data) {
+  const [mrCol, rxCol] = await Promise.all([
+    getCollection('medical_records'),
+    getCollection('prescriptions'),
+  ]);
+  const recordId = await getNextSequence('medical_records');
   const year = new Date().getFullYear();
   const code = `EMR-${year}-${Math.floor(1000 + Math.random() * 8999)}`;
+  const now = new Date();
 
-  const recordId = await insert(
-    `INSERT INTO dbo.medical_records (
-      record_code, patient_id, doctor_id, appointment_id, chief_complaint,
-      diagnosis, treatment_plan, vitals_bp, vitals_temp, vitals_pulse,
-      vitals_weight, report_summary, follow_up_date
-    )
-    OUTPUT INSERTED.id
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      code,
-      Number(data.patient_id),
-      Number(data.doctor_id),
-      data.appointment_id ? Number(data.appointment_id) : null,
-      data.chief_complaint,
-      data.diagnosis,
-      data.treatment_plan || null,
-      data.vitals_bp || null,
-      data.vitals_temp || null,
-      data.vitals_pulse || null,
-      data.vitals_weight || null,
-      data.report_summary || null,
-      data.follow_up_date || null,
-    ]
-  );
+  await mrCol.insertOne({
+    id: recordId,
+    record_code: code,
+    patient_id: Number(data.patient_id),
+    doctor_id: Number(data.doctor_id),
+    appointment_id: data.appointment_id ? Number(data.appointment_id) : null,
+    visit_date: now,
+    chief_complaint: data.chief_complaint,
+    diagnosis: data.diagnosis,
+    treatment_plan: data.treatment_plan || null,
+    vitals_bp: data.vitals_bp || null,
+    vitals_temp: data.vitals_temp || null,
+    vitals_pulse: data.vitals_pulse || null,
+    vitals_weight: data.vitals_weight || null,
+    report_summary: data.report_summary || null,
+    follow_up_date: data.follow_up_date || null,
+    created_at: now,
+    updated_at: now,
+  });
 
   if (Array.isArray(data.prescriptions)) {
     for (const rx of data.prescriptions) {
       if (!rx.medicine_name) continue;
-      await query(
-        `INSERT INTO dbo.prescriptions (
-          medical_record_id, patient_id, doctor_id, medicine_name,
-          dosage, frequency, duration, quantity, instructions
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          recordId,
-          Number(data.patient_id),
-          Number(data.doctor_id),
-          rx.medicine_name,
-          rx.dosage || 'As directed',
-          rx.frequency || 'Once daily',
-          rx.duration || '7 days',
-          Number(rx.quantity || 1),
-          rx.instructions || null,
-        ]
-      );
+      const rxId = await getNextSequence('prescriptions');
+      await rxCol.insertOne({
+        id: rxId,
+        medical_record_id: recordId,
+        patient_id: Number(data.patient_id),
+        doctor_id: Number(data.doctor_id),
+        medicine_name: rx.medicine_name,
+        dosage: rx.dosage || 'As directed',
+        frequency: rx.frequency || 'Once daily',
+        duration: rx.duration || '7 days',
+        quantity: Number(rx.quantity || 1),
+        instructions: rx.instructions || null,
+        status: 'Pending',
+        created_at: now,
+      });
     }
   }
 
@@ -116,17 +139,30 @@ async function create(data) {
 }
 
 async function getPendingPrescriptions() {
-  return query(
-    `SELECT pr.*,
-            CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
-            p.patient_code,
-            CONCAT(d.first_name, ' ', d.last_name) AS doctor_name
-     FROM dbo.prescriptions pr
-     JOIN dbo.patients p ON p.id = pr.patient_id
-     JOIN dbo.doctors d ON d.id = pr.doctor_id
-     WHERE pr.status = 'Pending'
-     ORDER BY pr.created_at DESC`
-  );
+  const [rxCol, patientsCol, doctorsCol] = await Promise.all([
+    getCollection('prescriptions'),
+    getCollection('patients'),
+    getCollection('doctors'),
+  ]);
+  const [items, patients, doctors] = await Promise.all([
+    rxCol.find({ status: 'Pending' }).sort({ created_at: -1 }).toArray(),
+    patientsCol.find({}).toArray(),
+    doctorsCol.find({}).toArray(),
+  ]);
+  const pMap = new Map(patients.map((p) => [p.id, p]));
+  const dMap = new Map(doctors.map((d) => [d.id, d]));
+
+  return items.map((pr) => {
+    const clean = stripId(pr);
+    const p = pMap.get(clean.patient_id);
+    const d = dMap.get(clean.doctor_id);
+    return {
+      ...clean,
+      patient_name: p ? `${p.first_name} ${p.last_name}` : null,
+      patient_code: p?.patient_code || null,
+      doctor_name: d ? `${d.first_name} ${d.last_name}` : null,
+    };
+  });
 }
 
 module.exports = {

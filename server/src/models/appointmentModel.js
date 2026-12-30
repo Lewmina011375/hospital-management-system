@@ -1,129 +1,135 @@
-const { query, insert } = require('../config/database');
+const { getCollection, getNextSequence, stripId } = require('../config/database');
+
+async function enrichAppointments(items) {
+  if (!items.length) return [];
+  const [patientsCol, doctorsCol, deptsCol] = await Promise.all([
+    getCollection('patients'),
+    getCollection('doctors'),
+    getCollection('departments'),
+  ]);
+  const [patients, doctors, depts] = await Promise.all([
+    patientsCol.find({}).toArray(),
+    doctorsCol.find({}).toArray(),
+    deptsCol.find({}).toArray(),
+  ]);
+  const pMap = new Map(patients.map((p) => [p.id, p]));
+  const dMap = new Map(doctors.map((d) => [d.id, d]));
+  const deptMap = new Map(depts.map((d) => [d.id, d.name]));
+
+  return items.map((a) => {
+    const clean = stripId(a);
+    const p = pMap.get(clean.patient_id);
+    const d = dMap.get(clean.doctor_id);
+    return {
+      ...clean,
+      patient_name: p ? `${p.first_name} ${p.last_name}` : null,
+      patient_code: p?.patient_code || null,
+      doctor_name: d ? `${d.first_name} ${d.last_name}` : null,
+      specialization: d?.specialization || null,
+      department_name: clean.department_id ? deptMap.get(clean.department_id) || null : null,
+    };
+  });
+}
 
 async function findAll({ date = '', status = '', doctorId = '', patientId = '' } = {}) {
-  let sql = `
-    SELECT a.*,
-           CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
-           p.patient_code,
-           CONCAT(d.first_name, ' ', d.last_name) AS doctor_name,
-           d.specialization,
-           dep.name AS department_name
-    FROM dbo.appointments a
-    JOIN dbo.patients p ON p.id = a.patient_id
-    JOIN dbo.doctors d ON d.id = a.doctor_id
-    LEFT JOIN dbo.departments dep ON dep.id = a.department_id
-    WHERE 1=1
-  `;
-  const params = [];
+  const col = await getCollection('appointments');
+  const filter = {};
+  if (date) filter.appointment_date = date;
+  if (status) filter.status = status;
+  if (doctorId) filter.doctor_id = Number(doctorId);
+  if (patientId) filter.patient_id = Number(patientId);
 
-  if (date) {
-    sql += ' AND a.appointment_date = ?';
-    params.push(date);
-  }
-  if (status) {
-    sql += ' AND a.status = ?';
-    params.push(status);
-  }
-  if (doctorId) {
-    sql += ' AND a.doctor_id = ?';
-    params.push(Number(doctorId));
-  }
-  if (patientId) {
-    sql += ' AND a.patient_id = ?';
-    params.push(Number(patientId));
-  }
-
-  sql += ' ORDER BY a.appointment_date DESC, a.appointment_time ASC';
-  return query(sql, params);
+  const docs = await col
+    .find(filter)
+    .sort({ appointment_date: -1, appointment_time: 1 })
+    .toArray();
+  return enrichAppointments(docs);
 }
 
 async function findById(id) {
-  const rows = await query(
-    `SELECT TOP (1) a.*,
-            CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
-            p.patient_code,
-            CONCAT(d.first_name, ' ', d.last_name) AS doctor_name,
-            d.specialization,
-            dep.name AS department_name
-     FROM dbo.appointments a
-     JOIN dbo.patients p ON p.id = a.patient_id
-     JOIN dbo.doctors d ON d.id = a.doctor_id
-     LEFT JOIN dbo.departments dep ON dep.id = a.department_id
-     WHERE a.id = ?`,
-    [Number(id)]
-  );
-  return rows[0] || null;
+  const col = await getCollection('appointments');
+  const doc = await col.findOne({ id: Number(id) });
+  if (!doc) return null;
+  const [enriched] = await enrichAppointments([doc]);
+  return enriched;
 }
 
 async function findConflict(doctorId, date, time, excludeId = null) {
-  let sql = `
-    SELECT TOP (1) id FROM dbo.appointments
-    WHERE doctor_id = ? AND appointment_date = ? AND appointment_time = ?
-      AND status NOT IN ('Cancelled', 'No Show')
-  `;
+  const col = await getCollection('appointments');
   const normalizedTime = String(time).length === 5 ? `${time}:00` : String(time);
-  const params = [Number(doctorId), date, normalizedTime];
-  if (excludeId) {
-    sql += ' AND id <> ?';
-    params.push(Number(excludeId));
-  }
-  const rows = await query(sql, params);
-  return rows[0] || null;
+  const filter = {
+    doctor_id: Number(doctorId),
+    appointment_date: date,
+    appointment_time: normalizedTime,
+    status: { $nin: ['Cancelled', 'No Show'] },
+  };
+  if (excludeId) filter.id = { $ne: Number(excludeId) };
+  const doc = await col.findOne(filter, { projection: { id: 1 } });
+  return doc ? { id: doc.id } : null;
 }
 
 async function create(data, userId) {
+  const col = await getCollection('appointments');
+  const id = await getNextSequence('appointments');
   const year = new Date().getFullYear();
   const code = `APT-${year}-${Math.floor(1000 + Math.random() * 8999)}`;
-  const normalizedTime = data.appointment_time.length === 5 ? `${data.appointment_time}:00` : data.appointment_time;
+  const normalizedTime =
+    String(data.appointment_time).length === 5
+      ? `${data.appointment_time}:00`
+      : String(data.appointment_time);
+  const now = new Date();
 
-  const id = await insert(
-    `INSERT INTO dbo.appointments (
-      appointment_code, patient_id, doctor_id, department_id,
-      appointment_date, appointment_time, status, reason, notes, created_by
-    )
-    OUTPUT INSERTED.id
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      code,
-      Number(data.patient_id),
-      Number(data.doctor_id),
-      data.department_id ? Number(data.department_id) : null,
-      data.appointment_date,
-      normalizedTime,
-      data.status || 'Scheduled',
-      data.reason || null,
-      data.notes || null,
-      userId ? Number(userId) : null,
-    ]
-  );
+  await col.insertOne({
+    id,
+    appointment_code: code,
+    patient_id: Number(data.patient_id),
+    doctor_id: Number(data.doctor_id),
+    department_id: data.department_id ? Number(data.department_id) : null,
+    appointment_date: data.appointment_date,
+    appointment_time: normalizedTime,
+    status: data.status || 'Scheduled',
+    reason: data.reason || null,
+    notes: data.notes || null,
+    created_by: userId ? Number(userId) : null,
+    created_at: now,
+    updated_at: now,
+  });
   return findById(id);
 }
 
 async function update(id, data) {
-  const updates = [];
-  const params = [];
-  const allowed = ['doctor_id', 'department_id', 'appointment_date', 'appointment_time', 'status', 'reason', 'notes'];
-
+  const allowed = [
+    'doctor_id',
+    'department_id',
+    'appointment_date',
+    'appointment_time',
+    'status',
+    'reason',
+    'notes',
+  ];
+  const updates = {};
   for (const field of allowed) {
     if (Object.prototype.hasOwnProperty.call(data, field)) {
-      let value = data[field];
-      if (field === 'appointment_time' && value && value.length === 5) {
+      let value = data[field] === '' ? null : data[field];
+      if (field === 'appointment_time' && value && String(value).length === 5) {
         value = `${value}:00`;
       }
-      updates.push(`${field} = ?`);
-      params.push(value === '' ? null : value);
+      if ((field === 'doctor_id' || field === 'department_id') && value !== null) {
+        value = Number(value);
+      }
+      updates[field] = value;
     }
   }
-
-  if (updates.length === 0) return findById(id);
-  updates.push('updated_at = SYSDATETIME()');
-  params.push(Number(id));
-  await query(`UPDATE dbo.appointments SET ${updates.join(', ')} WHERE id = ?`, params);
+  if (Object.keys(updates).length === 0) return findById(id);
+  updates.updated_at = new Date();
+  const col = await getCollection('appointments');
+  await col.updateOne({ id: Number(id) }, { $set: updates });
   return findById(id);
 }
 
 async function remove(id) {
-  return query('DELETE FROM dbo.appointments WHERE id = ?', [Number(id)]);
+  const col = await getCollection('appointments');
+  return col.deleteOne({ id: Number(id) });
 }
 
 module.exports = {

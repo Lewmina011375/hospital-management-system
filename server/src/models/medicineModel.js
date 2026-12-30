@@ -1,63 +1,78 @@
-const { query, insert } = require('../config/database');
+const {
+  getCollection,
+  getNextSequence,
+  stripId,
+  regexContains,
+  todayISO,
+  addDaysISO,
+} = require('../config/database');
+
+function decorateMedicine(doc) {
+  const clean = stripId(doc);
+  const today = todayISO();
+  const soon = addDaysISO(30);
+  const expiry = String(clean.expiry_date || '').slice(0, 10);
+  return {
+    ...clean,
+    is_low_stock: Number(clean.stock_quantity) <= Number(clean.reorder_level) ? 1 : 0,
+    is_expiring_soon: expiry && expiry <= soon ? 1 : 0,
+    is_expired: expiry && expiry < today ? 1 : 0,
+  };
+}
 
 async function findAll({ search = '', category = '', alert = '' } = {}) {
-  let sql = `
-    SELECT m.*,
-           CASE WHEN m.stock_quantity <= m.reorder_level THEN 1 ELSE 0 END AS is_low_stock,
-           CASE WHEN m.expiry_date <= DATEADD(DAY, 30, CAST(GETDATE() AS DATE)) THEN 1 ELSE 0 END AS is_expiring_soon,
-           CASE WHEN m.expiry_date < CAST(GETDATE() AS DATE) THEN 1 ELSE 0 END AS is_expired
-    FROM dbo.medicines m
-    WHERE m.is_active = 1
-  `;
-  const params = [];
-
+  const col = await getCollection('medicines');
+  const filter = { is_active: true };
   if (search) {
-    const like = `%${search}%`;
-    sql += ' AND (m.name LIKE ? OR m.generic_name LIKE ? OR m.medicine_code LIKE ? OR m.batch_number LIKE ?)';
-    params.push(like, like, like, like);
+    const rx = regexContains(search);
+    filter.$or = [
+      { name: rx },
+      { generic_name: rx },
+      { medicine_code: rx },
+      { batch_number: rx },
+    ];
   }
-  if (category) {
-    sql += ' AND m.category = ?';
-    params.push(category);
-  }
-  if (alert === 'low') {
-    sql += ' AND m.stock_quantity <= m.reorder_level';
-  } else if (alert === 'expiry') {
-    sql += ' AND m.expiry_date <= DATEADD(DAY, 30, CAST(GETDATE() AS DATE))';
-  }
+  if (category) filter.category = category;
 
-  sql += ' ORDER BY m.name ASC';
-  return query(sql, params);
+  const docs = await col.find(filter).sort({ name: 1 }).toArray();
+  let items = docs.map(decorateMedicine);
+  if (alert === 'low') {
+    items = items.filter((m) => m.is_low_stock === 1);
+  } else if (alert === 'expiry') {
+    items = items.filter((m) => m.is_expiring_soon === 1);
+  }
+  return items;
 }
 
 async function findById(id) {
-  const rows = await query('SELECT TOP (1) * FROM dbo.medicines WHERE id = ?', [Number(id)]);
-  return rows[0] || null;
+  const col = await getCollection('medicines');
+  const doc = await col.findOne({ id: Number(id) });
+  return stripId(doc);
 }
 
 async function create(data) {
+  const col = await getCollection('medicines');
+  const id = await getNextSequence('medicines');
   const code = data.medicine_code || `MED-${Math.floor(100 + Math.random() * 899)}`;
-  const id = await insert(
-    `INSERT INTO dbo.medicines (
-      medicine_code, name, generic_name, category, manufacturer,
-      batch_number, unit_price, stock_quantity, reorder_level, unit, expiry_date
-    )
-    OUTPUT INSERTED.id
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      code,
-      data.name,
-      data.generic_name || null,
-      data.category,
-      data.manufacturer || null,
-      data.batch_number,
-      Number(data.unit_price || 0),
-      Number(data.stock_quantity || 0),
-      Number(data.reorder_level || 20),
-      data.unit || 'Tablet',
-      data.expiry_date,
-    ]
-  );
+  const now = new Date();
+
+  await col.insertOne({
+    id,
+    medicine_code: code,
+    name: data.name,
+    generic_name: data.generic_name || null,
+    category: data.category,
+    manufacturer: data.manufacturer || null,
+    batch_number: data.batch_number,
+    unit_price: Number(data.unit_price || 0),
+    stock_quantity: Number(data.stock_quantity || 0),
+    reorder_level: Number(data.reorder_level || 20),
+    unit: data.unit || 'Tablet',
+    expiry_date: data.expiry_date,
+    is_active: true,
+    created_at: now,
+    updated_at: now,
+  });
   return findById(id);
 }
 
@@ -66,73 +81,105 @@ async function update(id, data) {
     'name', 'generic_name', 'category', 'manufacturer',
     'batch_number', 'unit_price', 'stock_quantity', 'reorder_level', 'unit', 'expiry_date',
   ];
-  const updates = [];
-  const params = [];
-
+  const updates = {};
   for (const field of allowed) {
     if (Object.prototype.hasOwnProperty.call(data, field)) {
-      updates.push(`${field} = ?`);
-      params.push(data[field] === '' ? null : data[field]);
+      let val = data[field] === '' ? null : data[field];
+      if (['unit_price', 'stock_quantity', 'reorder_level'].includes(field) && val !== null) {
+        val = Number(val);
+      }
+      updates[field] = val;
     }
   }
-  if (updates.length === 0) return findById(id);
-  updates.push('updated_at = SYSDATETIME()');
-  params.push(Number(id));
-  await query(`UPDATE dbo.medicines SET ${updates.join(', ')} WHERE id = ?`, params);
+  if (Object.keys(updates).length === 0) return findById(id);
+  updates.updated_at = new Date();
+  const col = await getCollection('medicines');
+  await col.updateOne({ id: Number(id) }, { $set: updates });
   return findById(id);
 }
 
 async function adjustStock(id, { movement_type, quantity, reference_note }, userId) {
+  const [medCol, movCol] = await Promise.all([
+    getCollection('medicines'),
+    getCollection('stock_movements'),
+  ]);
+  const med = await findById(id);
+  if (!med) return null;
+
   const qty = Number(quantity);
   const delta = movement_type === 'IN' ? qty : movement_type === 'ADJUSTMENT' ? qty : -qty;
+  const nextQty = Math.max(0, Number(med.stock_quantity) + delta);
 
-  await query(
-    `UPDATE dbo.medicines
-     SET stock_quantity = CASE WHEN stock_quantity + ? < 0 THEN 0 ELSE stock_quantity + ? END,
-         updated_at = SYSDATETIME()
-     WHERE id = ?`,
-    [delta, delta, Number(id)]
+  await medCol.updateOne(
+    { id: Number(id) },
+    { $set: { stock_quantity: nextQty, updated_at: new Date() } }
   );
-  await query(
-    `INSERT INTO dbo.stock_movements (medicine_id, movement_type, quantity, reference_note, performed_by)
-     VALUES (?, ?, ?, ?, ?)`,
-    [Number(id), movement_type, Math.abs(qty), reference_note || null, userId ? Number(userId) : null]
-  );
+
+  const movId = await getNextSequence('stock_movements');
+  await movCol.insertOne({
+    id: movId,
+    medicine_id: Number(id),
+    movement_type,
+    quantity: Math.abs(qty),
+    reference_note: reference_note || null,
+    performed_by: userId ? Number(userId) : null,
+    created_at: new Date(),
+  });
   return findById(id);
 }
 
 async function getStockMovements(limit = 50) {
-  return query(
-    `SELECT TOP (?) sm.*, m.name AS medicine_name, m.medicine_code, u.full_name AS performed_by_name
-     FROM dbo.stock_movements sm
-     JOIN dbo.medicines m ON m.id = sm.medicine_id
-     LEFT JOIN dbo.users u ON u.id = sm.performed_by
-     ORDER BY sm.created_at DESC`,
-    [Number(limit)]
-  );
+  const [movCol, medCol, usersCol] = await Promise.all([
+    getCollection('stock_movements'),
+    getCollection('medicines'),
+    getCollection('users'),
+  ]);
+  const [movs, meds, users] = await Promise.all([
+    movCol.find({}).sort({ created_at: -1 }).limit(Number(limit)).toArray(),
+    medCol.find({}, { projection: { id: 1, name: 1, medicine_code: 1 } }).toArray(),
+    usersCol.find({}, { projection: { id: 1, full_name: 1 } }).toArray(),
+  ]);
+  const medMap = new Map(meds.map((m) => [m.id, m]));
+  const userMap = new Map(users.map((u) => [u.id, u.full_name]));
+
+  return movs.map((sm) => {
+    const clean = stripId(sm);
+    const med = medMap.get(clean.medicine_id);
+    return {
+      ...clean,
+      medicine_name: med?.name || null,
+      medicine_code: med?.medicine_code || null,
+      performed_by_name: clean.performed_by ? userMap.get(clean.performed_by) || null : null,
+    };
+  });
 }
 
-async function dispensePrescription({ prescription_id, patient_id, medicine_id, quantity_dispensed }, userId) {
+async function dispensePrescription(
+  { prescription_id, patient_id, medicine_id, quantity_dispensed },
+  userId
+) {
   const med = await findById(medicine_id);
   if (!med) return null;
 
   const qty = Number(quantity_dispensed);
   const total = Number(med.unit_price) * qty;
 
-  await query(
-    `INSERT INTO dbo.pharmacy_dispensing (
-      prescription_id, patient_id, medicine_id, quantity_dispensed, unit_price, total_price, dispensed_by
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [
-      prescription_id ? Number(prescription_id) : null,
-      Number(patient_id),
-      Number(medicine_id),
-      qty,
-      Number(med.unit_price),
-      total,
-      userId ? Number(userId) : null,
-    ]
-  );
+  const [dispCol, rxCol] = await Promise.all([
+    getCollection('pharmacy_dispensing'),
+    getCollection('prescriptions'),
+  ]);
+  const dispId = await getNextSequence('pharmacy_dispensing');
+  await dispCol.insertOne({
+    id: dispId,
+    prescription_id: prescription_id ? Number(prescription_id) : null,
+    patient_id: Number(patient_id),
+    medicine_id: Number(medicine_id),
+    quantity_dispensed: qty,
+    unit_price: Number(med.unit_price),
+    total_price: total,
+    dispensed_by: userId ? Number(userId) : null,
+    dispensed_at: new Date(),
+  });
 
   await adjustStock(
     medicine_id,
@@ -145,7 +192,10 @@ async function dispensePrescription({ prescription_id, patient_id, medicine_id, 
   );
 
   if (prescription_id) {
-    await query("UPDATE dbo.prescriptions SET status = 'Dispensed' WHERE id = ?", [Number(prescription_id)]);
+    await rxCol.updateOne(
+      { id: Number(prescription_id) },
+      { $set: { status: 'Dispensed' } }
+    );
   }
   return { total, medicine: await findById(medicine_id) };
 }

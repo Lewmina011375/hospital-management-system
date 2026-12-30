@@ -1,112 +1,123 @@
-const { query, insert } = require('../config/database');
+const {
+  getCollection,
+  getNextSequence,
+  stripId,
+  regexContains,
+} = require('../config/database');
+
+async function enrichTests(items) {
+  if (!items.length) return [];
+  const [patientsCol, doctorsCol] = await Promise.all([
+    getCollection('patients'),
+    getCollection('doctors'),
+  ]);
+  const [patients, doctors] = await Promise.all([
+    patientsCol.find({}).toArray(),
+    doctorsCol.find({}).toArray(),
+  ]);
+  const pMap = new Map(patients.map((p) => [p.id, p]));
+  const dMap = new Map(doctors.map((d) => [d.id, d]));
+
+  return items.map((lt) => {
+    const clean = stripId(lt);
+    const p = pMap.get(clean.patient_id);
+    const d = dMap.get(clean.doctor_id);
+    return {
+      ...clean,
+      patient_name: p ? `${p.first_name} ${p.last_name}` : null,
+      patient_code: p?.patient_code || null,
+      doctor_name: d ? `${d.first_name} ${d.last_name}` : null,
+    };
+  });
+}
 
 async function findAll({ status = '', patientId = '', search = '' } = {}) {
-  let sql = `
-    SELECT lt.*,
-           CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
-           p.patient_code,
-           CONCAT(d.first_name, ' ', d.last_name) AS doctor_name
-    FROM dbo.laboratory_tests lt
-    JOIN dbo.patients p ON p.id = lt.patient_id
-    JOIN dbo.doctors d ON d.id = lt.doctor_id
-    WHERE 1=1
-  `;
-  const params = [];
+  const col = await getCollection('laboratory_tests');
+  const filter = {};
+  if (status) filter.report_status = status;
+  if (patientId) filter.patient_id = Number(patientId);
 
-  if (status) {
-    sql += ' AND lt.report_status = ?';
-    params.push(status);
-  }
-  if (patientId) {
-    sql += ' AND lt.patient_id = ?';
-    params.push(Number(patientId));
-  }
+  const docs = await col.find(filter).sort({ created_at: -1 }).toArray();
+  let enriched = await enrichTests(docs);
   if (search) {
-    const like = `%${search}%`;
-    sql += ' AND (lt.test_name LIKE ? OR lt.lab_code LIKE ? OR p.first_name LIKE ? OR p.last_name LIKE ?)';
-    params.push(like, like, like, like);
+    const rx = regexContains(search);
+    enriched = enriched.filter(
+      (t) =>
+        rx.test(t.test_name || '') ||
+        rx.test(t.lab_code || '') ||
+        rx.test(t.patient_name || '')
+    );
   }
-
-  sql += ' ORDER BY lt.created_at DESC';
-  return query(sql, params);
+  return enriched;
 }
 
 async function findById(id) {
-  const rows = await query(
-    `SELECT TOP (1) lt.*,
-            CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
-            p.patient_code,
-            CONCAT(d.first_name, ' ', d.last_name) AS doctor_name
-     FROM dbo.laboratory_tests lt
-     JOIN dbo.patients p ON p.id = lt.patient_id
-     JOIN dbo.doctors d ON d.id = lt.doctor_id
-     WHERE lt.id = ?`,
-    [Number(id)]
-  );
-  return rows[0] || null;
+  const col = await getCollection('laboratory_tests');
+  const doc = await col.findOne({ id: Number(id) });
+  if (!doc) return null;
+  const [enriched] = await enrichTests([doc]);
+  return enriched;
 }
 
 async function create(data) {
+  const col = await getCollection('laboratory_tests');
+  const id = await getNextSequence('laboratory_tests');
   const year = new Date().getFullYear();
   const code = `LAB-${year}-${Math.floor(1000 + Math.random() * 8999)}`;
-  const id = await insert(
-    `INSERT INTO dbo.laboratory_tests (
-      lab_code, patient_id, doctor_id, test_name, category, sample_type,
-      normal_range, fee, priority, report_status
-    )
-    OUTPUT INSERTED.id
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Requested')`,
-    [
-      code,
-      Number(data.patient_id),
-      Number(data.doctor_id),
-      data.test_name,
-      data.category || 'General',
-      data.sample_type || 'Blood',
-      data.normal_range || null,
-      Number(data.fee || 0),
-      data.priority || 'Routine',
-    ]
-  );
+  const now = new Date();
+
+  await col.insertOne({
+    id,
+    lab_code: code,
+    patient_id: Number(data.patient_id),
+    doctor_id: Number(data.doctor_id),
+    test_name: data.test_name,
+    category: data.category || 'General',
+    sample_type: data.sample_type || 'Blood',
+    sample_collected_at: null,
+    sample_collected_by: null,
+    result_value: null,
+    normal_range: data.normal_range || null,
+    result_notes: null,
+    report_status: 'Requested',
+    fee: Number(data.fee || 0),
+    priority: data.priority || 'Routine',
+    completed_at: null,
+    verified_by: null,
+    created_at: now,
+    updated_at: now,
+  });
   return findById(id);
 }
 
 async function collectSample(id, userId, sampleType) {
-  await query(
-    `UPDATE dbo.laboratory_tests
-     SET sample_type = COALESCE(?, sample_type),
-         sample_collected_at = SYSDATETIME(),
-         sample_collected_by = ?,
-         report_status = 'Sample Collected',
-         updated_at = SYSDATETIME()
-     WHERE id = ?`,
-    [sampleType || null, userId ? Number(userId) : null, Number(id)]
-  );
+  const col = await getCollection('laboratory_tests');
+  const updates = {
+    sample_collected_at: new Date(),
+    sample_collected_by: userId ? Number(userId) : null,
+    report_status: 'Sample Collected',
+    updated_at: new Date(),
+  };
+  if (sampleType) updates.sample_type = sampleType;
+
+  await col.updateOne({ id: Number(id) }, { $set: updates });
   return findById(id);
 }
 
 async function updateResult(id, data, userId) {
+  const col = await getCollection('laboratory_tests');
   const status = data.report_status || 'Completed';
-  await query(
-    `UPDATE dbo.laboratory_tests
-     SET result_value = ?,
-         normal_range = COALESCE(?, normal_range),
-         result_notes = ?,
-         report_status = ?,
-         completed_at = CASE WHEN ? = 'Completed' THEN SYSDATETIME() ELSE completed_at END,
-         verified_by = ?,
-         updated_at = SYSDATETIME()
-     WHERE id = ?`,
-    [
-      data.result_value,
-      data.normal_range || null,
-      data.result_notes || null,
-      status,
-      status,
-      userId ? Number(userId) : null,
-      Number(id),
-    ]
-  );
+  const updates = {
+    result_value: data.result_value,
+    result_notes: data.result_notes || null,
+    report_status: status,
+    verified_by: userId ? Number(userId) : null,
+    updated_at: new Date(),
+  };
+  if (data.normal_range) updates.normal_range = data.normal_range;
+  if (status === 'Completed') updates.completed_at = new Date();
+
+  await col.updateOne({ id: Number(id) }, { $set: updates });
   return findById(id);
 }
 

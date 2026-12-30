@@ -1,6 +1,6 @@
 # Hospital Management System (HMS)
 
-Full-stack Hospital Management System built in accordance with the Software Specification Document using **React 19 + Vite**, **Node.js + Express 5**, and **Microsoft SQL Server (SSMS)**.
+Full-stack Hospital Management System built in accordance with the Software Specification Document using **React 19 + Vite**, **Node.js + Express 5**, and **MongoDB (Atlas / Compass)**. *(Legacy Microsoft SQL Server scripts remain in `database/*.sql` for reference.)*
 
 ## Key Features
 - **Authentication & RBAC**: Secure JWT authentication, bcrypt password hashing, password reset flow, automatic session timeout (30 min inactivity), audit logging, and 7 hospital roles (`Administrator`, `Doctor`, `Nurse`, `Receptionist`, `Laboratory Staff`, `Pharmacist`, `Accountant`).
@@ -26,13 +26,20 @@ hospital-management-system/
 
 ## Quick Start
 
-### 1. Database Setup (Microsoft SQL Server / SSMS)
-1. Open **SQL Server Management Studio (SSMS)** and connect to your SQL Server instance (e.g. `localhost` or `.\SQLEXPRESS`).
-2. Open [`database/schema.sql`](database/schema.sql) and click **Execute (`F5`)**. This creates `hospital_management_system` and all 22 tables.
-3. Open [`database/seed.sql`](database/seed.sql) and click **Execute (`F5`)**. This loads demo users, patients, doctors, appointments, labs, pharmacy alerts, billing, and staff records.
-4. *(Optional)* Run `database/migrations/001_initial_schema.sql` and `002_audit_logs_and_indexes.sql` to record migration versions and composite indexes.
+### 1. Database Setup (MongoDB Atlas / Local MongoDB)
+1. Create a free cluster on [MongoDB Atlas](https://www.mongodb.com/atlas) (M0 Free Tier) and create a database user.
+2. Under **Network Access**, add your IP (or `0.0.0.0/0` for cloud deployments like Vercel).
+3. Copy your connection string (`MONGODB_URI`) into `server/.env`:
+   ```env
+   MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority
+   MONGODB_DB_NAME=hospitalDB
+   ```
+4. Seed the Sri Lankan demo data (all 22 collections, indexes, and LKR / `Rs.` records):
+   ```bash
+   npm run seed:mongo
+   ```
 
-> **SQL Server Tip**: Make sure **TCP/IP** is enabled in SQL Server Configuration Manager and **SQL Server Authentication** is enabled if connecting with `DB_USER=sa`.
+*(Optional: legacy SSMS / Azure SQL scripts are preserved in `database/schema.sql`, `database/seed.sql`, `database/azure-schema.sql`, and `database/azure-seed.sql`.)*
 
 ### 2. Backend Setup
 ```bash

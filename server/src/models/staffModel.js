@@ -1,150 +1,211 @@
-const { query, insert } = require('../config/database');
+const {
+  getCollection,
+  getNextSequence,
+  stripId,
+  regexContains,
+  todayISO,
+} = require('../config/database');
 
 async function findAll({ search = '', departmentId = '', status = '' } = {}) {
-  let sql = `
-    SELECT e.*, d.name AS department_name
-    FROM dbo.employees e
-    LEFT JOIN dbo.departments d ON d.id = e.department_id
-    WHERE 1=1
-  `;
-  const params = [];
-
+  const [empCol, deptsCol] = await Promise.all([
+    getCollection('employees'),
+    getCollection('departments'),
+  ]);
+  const filter = {};
   if (search) {
-    const like = `%${search}%`;
-    sql += ' AND (e.first_name LIKE ? OR e.last_name LIKE ? OR e.employee_code LIKE ? OR e.role_title LIKE ?)';
-    params.push(like, like, like, like);
+    const rx = regexContains(search);
+    filter.$or = [
+      { first_name: rx },
+      { last_name: rx },
+      { employee_code: rx },
+      { role_title: rx },
+    ];
   }
-  if (departmentId) {
-    sql += ' AND e.department_id = ?';
-    params.push(Number(departmentId));
-  }
-  if (status) {
-    sql += ' AND e.status = ?';
-    params.push(status);
-  }
+  if (departmentId) filter.department_id = Number(departmentId);
+  if (status) filter.status = status;
 
-  sql += ' ORDER BY e.first_name ASC';
-  return query(sql, params);
+  const [emps, depts] = await Promise.all([
+    empCol.find(filter).sort({ first_name: 1 }).toArray(),
+    deptsCol.find({}).toArray(),
+  ]);
+  const deptMap = new Map(depts.map((d) => [d.id, d.name]));
+
+  return emps.map((e) => {
+    const clean = stripId(e);
+    return {
+      ...clean,
+      department_name: clean.department_id ? deptMap.get(clean.department_id) || null : null,
+    };
+  });
 }
 
 async function findById(id) {
-  const rows = await query(
-    `SELECT TOP (1) e.*, d.name AS department_name
-     FROM dbo.employees e
-     LEFT JOIN dbo.departments d ON d.id = e.department_id
-     WHERE e.id = ?`,
-    [Number(id)]
-  );
-  return rows[0] || null;
+  const [empCol, deptsCol] = await Promise.all([
+    getCollection('employees'),
+    getCollection('departments'),
+  ]);
+  const doc = await empCol.findOne({ id: Number(id) });
+  if (!doc) return null;
+  const clean = stripId(doc);
+  const dept = clean.department_id ? await deptsCol.findOne({ id: clean.department_id }) : null;
+  return { ...clean, department_name: dept?.name || null };
 }
 
 async function create(data) {
+  const empCol = await getCollection('employees');
+  const id = await getNextSequence('employees');
   const code = data.employee_code || `EMP-${Math.floor(1000 + Math.random() * 8999)}`;
-  const id = await insert(
-    `INSERT INTO dbo.employees (
-      employee_code, first_name, last_name, role_title, department_id,
-      phone, email, hire_date, salary, shift, status, address
-    )
-    OUTPUT INSERTED.id
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      code,
-      data.first_name.trim(),
-      data.last_name.trim(),
-      data.role_title.trim(),
-      data.department_id ? Number(data.department_id) : null,
-      data.phone.trim(),
-      data.email.trim(),
-      data.hire_date || new Date().toISOString().slice(0, 10),
-      Number(data.salary || 0),
-      data.shift || 'Morning',
-      data.status || 'Active',
-      data.address || null,
-    ]
-  );
+  const now = new Date();
+
+  await empCol.insertOne({
+    id,
+    employee_code: code,
+    user_id: data.user_id ? Number(data.user_id) : null,
+    first_name: data.first_name.trim(),
+    last_name: data.last_name.trim(),
+    role_title: data.role_title.trim(),
+    department_id: data.department_id ? Number(data.department_id) : null,
+    phone: data.phone.trim(),
+    email: data.email.trim(),
+    hire_date: data.hire_date || todayISO(),
+    salary: Number(data.salary || 0),
+    shift: data.shift || 'Morning',
+    status: data.status || 'Active',
+    address: data.address || null,
+    created_at: now,
+    updated_at: now,
+  });
   return findById(id);
 }
 
 async function getAttendance({ date = '', employeeId = '' } = {}) {
-  let sql = `
-    SELECT a.*,
-           CONCAT(e.first_name, ' ', e.last_name) AS employee_name,
-           e.employee_code,
-           e.role_title,
-           d.name AS department_name
-    FROM dbo.attendance a
-    JOIN dbo.employees e ON e.id = a.employee_id
-    LEFT JOIN dbo.departments d ON d.id = e.department_id
-    WHERE 1=1
-  `;
-  const params = [];
-  if (date) {
-    sql += ' AND a.attendance_date = ?';
-    params.push(date);
-  }
-  if (employeeId) {
-    sql += ' AND a.employee_id = ?';
-    params.push(Number(employeeId));
-  }
-  sql += ' ORDER BY a.attendance_date DESC, e.first_name ASC';
-  return query(sql, params);
+  const [attCol, empCol, deptsCol] = await Promise.all([
+    getCollection('attendance'),
+    getCollection('employees'),
+    getCollection('departments'),
+  ]);
+  const filter = {};
+  if (date) filter.attendance_date = date;
+  if (employeeId) filter.employee_id = Number(employeeId);
+
+  const [records, emps, depts] = await Promise.all([
+    attCol.find(filter).sort({ attendance_date: -1 }).toArray(),
+    empCol.find({}).toArray(),
+    deptsCol.find({}).toArray(),
+  ]);
+  const eMap = new Map(emps.map((e) => [e.id, e]));
+  const dMap = new Map(depts.map((d) => [d.id, d.name]));
+
+  return records
+    .map((a) => {
+      const clean = stripId(a);
+      const emp = eMap.get(clean.employee_id);
+      return {
+        ...clean,
+        employee_name: emp ? `${emp.first_name} ${emp.last_name}` : null,
+        employee_code: emp?.employee_code || null,
+        role_title: emp?.role_title || null,
+        department_name: emp?.department_id ? dMap.get(emp.department_id) || null : null,
+      };
+    })
+    .sort((a, b) => {
+      if (a.attendance_date !== b.attendance_date) {
+        return String(b.attendance_date).localeCompare(String(a.attendance_date));
+      }
+      return String(a.employee_name || '').localeCompare(String(b.employee_name || ''));
+    });
 }
 
 async function markAttendance(data, userId) {
+  const attCol = await getCollection('attendance');
   const empId = Number(data.employee_id);
-  const attDate = data.attendance_date || new Date().toISOString().slice(0, 10);
-  const recBy = userId ? Number(userId) : null;
+  const attDate = data.attendance_date || todayISO();
+  const existing = await attCol.findOne({ employee_id: empId, attendance_date: attDate });
 
-  await query(
-    `IF EXISTS (SELECT 1 FROM dbo.attendance WHERE employee_id = ? AND attendance_date = ?)
-       UPDATE dbo.attendance
-       SET check_in = ?, check_out = ?, status = ?, notes = ?, recorded_by = ?
-       WHERE employee_id = ? AND attendance_date = ?
-     ELSE
-       INSERT INTO dbo.attendance (employee_id, attendance_date, check_in, check_out, status, notes, recorded_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [
-      empId, attDate,
-      data.check_in || null, data.check_out || null, data.status || 'Present', data.notes || null, recBy,
-      empId, attDate,
-      empId, attDate, data.check_in || null, data.check_out || null, data.status || 'Present', data.notes || null, recBy,
-    ]
-  );
+  if (existing) {
+    await attCol.updateOne(
+      { id: existing.id },
+      {
+        $set: {
+          check_in: data.check_in || null,
+          check_out: data.check_out || null,
+          status: data.status || 'Present',
+          notes: data.notes || null,
+          recorded_by: userId ? Number(userId) : null,
+        },
+      }
+    );
+  } else {
+    const id = await getNextSequence('attendance');
+    await attCol.insertOne({
+      id,
+      employee_id: empId,
+      attendance_date: attDate,
+      check_in: data.check_in || null,
+      check_out: data.check_out || null,
+      status: data.status || 'Present',
+      notes: data.notes || null,
+      recorded_by: userId ? Number(userId) : null,
+      created_at: new Date(),
+    });
+  }
+
   return getAttendance({ date: attDate, employeeId: empId });
 }
 
 async function getLeaves() {
-  return query(
-    `SELECT l.*,
-            CONCAT(e.first_name, ' ', e.last_name) AS employee_name,
-            e.employee_code,
-            e.role_title,
-            u.full_name AS approved_by_name
-     FROM dbo.leave_records l
-     JOIN dbo.employees e ON e.id = l.employee_id
-     LEFT JOIN dbo.users u ON u.id = l.approved_by
-     ORDER BY l.created_at DESC`
-  );
+  const [lvCol, empCol, usersCol] = await Promise.all([
+    getCollection('leave_records'),
+    getCollection('employees'),
+    getCollection('users'),
+  ]);
+  const [leaves, emps, users] = await Promise.all([
+    lvCol.find({}).sort({ created_at: -1 }).toArray(),
+    empCol.find({}).toArray(),
+    usersCol.find({}, { projection: { id: 1, full_name: 1 } }).toArray(),
+  ]);
+  const eMap = new Map(emps.map((e) => [e.id, e]));
+  const uMap = new Map(users.map((u) => [u.id, u.full_name]));
+
+  return leaves.map((l) => {
+    const clean = stripId(l);
+    const emp = eMap.get(clean.employee_id);
+    return {
+      ...clean,
+      employee_name: emp ? `${emp.first_name} ${emp.last_name}` : null,
+      employee_code: emp?.employee_code || null,
+      role_title: emp?.role_title || null,
+      approved_by_name: clean.approved_by ? uMap.get(clean.approved_by) || null : null,
+    };
+  });
 }
 
 async function createLeave(data) {
-  const id = await insert(
-    `INSERT INTO dbo.leave_records (employee_id, leave_type, start_date, end_date, reason, status)
-     OUTPUT INSERTED.id
-     VALUES (?, ?, ?, ?, ?, 'Pending')`,
-    [Number(data.employee_id), data.leave_type, data.start_date, data.end_date, data.reason]
-  );
-  const rows = await query('SELECT * FROM dbo.leave_records WHERE id = ?', [id]);
-  return rows[0];
+  const lvCol = await getCollection('leave_records');
+  const id = await getNextSequence('leave_records');
+  const doc = {
+    id,
+    employee_id: Number(data.employee_id),
+    leave_type: data.leave_type,
+    start_date: data.start_date,
+    end_date: data.end_date,
+    reason: data.reason,
+    status: 'Pending',
+    approved_by: null,
+    created_at: new Date(),
+  };
+  await lvCol.insertOne(doc);
+  return doc;
 }
 
 async function updateLeaveStatus(id, status, userId) {
-  await query(
-    'UPDATE dbo.leave_records SET status = ?, approved_by = ? WHERE id = ?',
-    [status, userId ? Number(userId) : null, Number(id)]
+  const lvCol = await getCollection('leave_records');
+  await lvCol.updateOne(
+    { id: Number(id) },
+    { $set: { status, approved_by: userId ? Number(userId) : null } }
   );
-  const rows = await query('SELECT * FROM dbo.leave_records WHERE id = ?', [Number(id)]);
-  return rows[0] || null;
+  const doc = await lvCol.findOne({ id: Number(id) });
+  return stripId(doc);
 }
 
 module.exports = {
