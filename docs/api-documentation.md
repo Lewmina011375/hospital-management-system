@@ -16,6 +16,7 @@ Protected endpoints require `Authorization: Bearer <JWT_TOKEN>`.
 
 ## Auth (`/api/auth`)
 - `POST /login` — Authenticate using `{ username, password }`.
+- `POST /register` — Self-register a new non-admin staff account (`{ full_name, username, email, phone?, role?, password }`).
 - `POST /forgot-password` — Request a reset token by `{ email }`.
 - `POST /reset-password` — Reset password using `{ token, newPassword }`.
 - `POST /logout` *(auth)* — Record logout audit event.

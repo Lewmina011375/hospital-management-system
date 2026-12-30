@@ -2,7 +2,12 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { generateToken, verifyToken } = require('../../server/src/utils/generateToken');
-const { validateLogin, validateForgotPassword, validateResetPassword } = require('../../server/src/validators/authValidator');
+const {
+  validateLogin,
+  validateRegister,
+  validateForgotPassword,
+  validateResetPassword,
+} = require('../../server/src/validators/authValidator');
 const { validateCreatePatient } = require('../../server/src/validators/patientValidator');
 const { validateCreateAppointment } = require('../../server/src/validators/appointmentValidator');
 const roleMiddleware = require('../../server/src/middleware/roleMiddleware');
@@ -18,6 +23,26 @@ test('JWT helper generates and verifies payload correctly', () => {
 test('Auth validators reject invalid payloads and accept valid ones', () => {
   assert.ok(validateLogin({}).length >= 2);
   assert.equal(validateLogin({ username: 'admin', password: 'Password@123' }).length, 0);
+  assert.ok(validateRegister({}).length >= 4);
+  assert.ok(
+    validateRegister({
+      full_name: 'Bad Admin',
+      username: 'badadmin',
+      email: 'bad@hms.local',
+      password: 'Password@123',
+      role: 'Administrator',
+    }).length > 0
+  );
+  assert.equal(
+    validateRegister({
+      full_name: 'Kasun Perera',
+      username: 'kasun.perera',
+      email: 'kasun@hms.local',
+      password: 'Password@123',
+      role: 'Receptionist',
+    }).length,
+    0
+  );
   assert.ok(validateForgotPassword({ email: 'not-an-email' }).length > 0);
   assert.equal(validateForgotPassword({ email: 'admin@hms.local' }).length, 0);
   assert.ok(validateResetPassword({ token: 'abc', newPassword: 'short' }).length > 0);

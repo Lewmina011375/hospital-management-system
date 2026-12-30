@@ -5,6 +5,7 @@ const roleMiddleware = require('../middleware/roleMiddleware');
 const validateMiddleware = require('../middleware/validateMiddleware');
 const {
   validateLogin,
+  validateRegister,
   validateForgotPassword,
   validateResetPassword,
   validateChangePassword,
@@ -13,6 +14,7 @@ const {
 const router = express.Router();
 
 router.post('/login', validateMiddleware(validateLogin), authController.login);
+router.post('/register', validateMiddleware(validateRegister), authController.register);
 router.post('/forgot-password', validateMiddleware(validateForgotPassword), authController.forgotPassword);
 router.post('/reset-password', validateMiddleware(validateResetPassword), authController.resetPassword);
 

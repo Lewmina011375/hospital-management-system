@@ -3,6 +3,7 @@ import useAuth from '../hooks/useAuth';
 import MainLayout from '../components/layout/MainLayout';
 
 import Login from '../pages/auth/Login';
+import Register from '../pages/auth/Register';
 import ForgotPassword from '../pages/auth/ForgotPassword';
 import Dashboard from '../pages/dashboard/Dashboard';
 import PatientList from '../pages/patients/PatientList';
@@ -51,6 +52,10 @@ export default function AppRoutes() {
       <Route
         path="/login"
         element={isAuthenticated ? <Navigate to="/dashboard" replace /> : <Login />}
+      />
+      <Route
+        path="/register"
+        element={isAuthenticated ? <Navigate to="/dashboard" replace /> : <Register />}
       />
       <Route path="/forgot-password" element={<ForgotPassword />} />
 

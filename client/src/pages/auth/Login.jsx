@@ -118,14 +118,28 @@ export default function Login() {
 
           <div
             style={{
-              marginTop: 22,
-              paddingTop: 16,
+              marginTop: 18,
+              textAlign: 'center',
+              fontSize: 13,
+              color: '#475569',
+            }}
+          >
+            Don&apos;t have an account?{' '}
+            <Link to="/register" style={{ fontWeight: 600 }}>
+              Create account
+            </Link>
+          </div>
+
+          <div
+            style={{
+              marginTop: 16,
+              paddingTop: 14,
               borderTop: '1px solid #e2e8f0',
               fontSize: 12,
               color: '#64748b',
             }}
           >
-            Demo accounts (after loading <code>database/seed.sql</code>):{' '}
+            Demo accounts:{' '}
             <strong>admin</strong>, <strong>dr.perera</strong>,{' '}
             <strong>reception</strong>, <strong>labtech</strong>,{' '}
             <strong>pharmacist</strong>, <strong>accountant</strong> — password:{' '}

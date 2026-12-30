@@ -52,6 +52,20 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
+  const register = useCallback(async (payload) => {
+    setLoading(true);
+    try {
+      const data = await authService.register(payload);
+      localStorage.setItem('hms_token', data.token);
+      localStorage.setItem('hms_user', JSON.stringify(data.user));
+      setToken(data.token);
+      setUser(data.user);
+      return data.user;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   // Automatic session timeout (PDF Section 4 Security requirement)
   useEffect(() => {
     if (!token) return undefined;
@@ -95,6 +109,7 @@ export function AuthProvider({ children }) {
         loading,
         isAuthenticated: Boolean(token && user),
         login,
+        register,
         logout,
         hasRole,
       }}

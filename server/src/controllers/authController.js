@@ -7,6 +7,15 @@ async function login(req, res) {
   return successResponse(res, { message: 'Login successful', data: result });
 }
 
+async function register(req, res) {
+  const result = await authService.register(req.body, req.ip);
+  return successResponse(res, {
+    statusCode: 201,
+    message: 'Account created successfully',
+    data: result,
+  });
+}
+
 async function logout(req, res) {
   await userModel.logAudit({
     userId: req.user?.id,
@@ -54,6 +63,7 @@ async function getAuditLogs(req, res) {
 
 module.exports = {
   login,
+  register,
   logout,
   getMe,
   forgotPassword,

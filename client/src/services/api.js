@@ -20,8 +20,9 @@ api.interceptors.response.use(
   (response) => response,
   (error) => {
     if (error.response?.status === 401) {
-      const isLoginRequest = error.config?.url?.includes('/auth/login');
-      if (!isLoginRequest) {
+      const url = error.config?.url || '';
+      const isAuthRequest = url.includes('/auth/login') || url.includes('/auth/register');
+      if (!isAuthRequest) {
         localStorage.removeItem('hms_token');
         localStorage.removeItem('hms_user');
         window.dispatchEvent(new CustomEvent('hms:unauthorized'));
@@ -31,8 +32,11 @@ api.interceptors.response.use(
   }
 );
 
-export const extractError = (err) =>
-  err?.response?.data?.message || err?.message || 'An unexpected error occurred.';
+export const extractError = (err) => {
+  const firstFieldError = err?.response?.data?.errors?.[0]?.message;
+  if (firstFieldError) return firstFieldError;
+  return err?.response?.data?.message || err?.message || 'An unexpected error occurred.';
+};
 
 // Additional module helpers keeping the clean services/ tree structure
 export const medicalRecordApi = {
