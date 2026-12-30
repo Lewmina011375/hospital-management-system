@@ -83,28 +83,31 @@ export default function Sidebar({ isOpen, onClose }) {
         </div>
 
         <nav className="sidebar-nav">
-          {NAV_GROUPS.map((group) => {
+          {NAV_GROUPS.map((group, groupIdx) => {
             const visibleItems = group.items.filter(
               (item) => !item.roles || hasRole(...item.roles)
             );
             if (visibleItems.length === 0) return null;
 
             return (
-              <div key={group.label}>
+              <div key={group.label} className="sidebar-group">
                 <div className="sidebar-section-label">{group.label}</div>
-                {visibleItems.map((item) => {
+                {visibleItems.map((item, itemIdx) => {
                   const Icon = item.icon;
                   return (
                     <NavLink
                       key={item.to}
                       to={item.to}
                       onClick={onClose}
+                      style={{ '--nav-index': groupIdx * 3 + itemIdx }}
                       className={({ isActive }) =>
                         `sidebar-link ${isActive ? 'active' : ''}`
                       }
                     >
-                      <Icon size={18} />
-                      <span>{item.label}</span>
+                      <span className="sidebar-link-icon">
+                        <Icon size={18} />
+                      </span>
+                      <span className="sidebar-link-label">{item.label}</span>
                     </NavLink>
                   );
                 })}

@@ -45,7 +45,9 @@ export default function Navbar({ onToggleMenu }) {
         >
           <Menu size={20} />
         </button>
-        <div className="navbar-title">{matched?.title || 'Hospital Management System'}</div>
+        <div key={matched?.prefix || 'default'} className="navbar-title">
+          {matched?.title || 'Hospital Management System'}
+        </div>
       </div>
 
       <div className="navbar-right">
