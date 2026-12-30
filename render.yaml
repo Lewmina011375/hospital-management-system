@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: medcare-hms-api
+    runtime: node
+    plan: free
+    rootDir: server
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 5000
+      - key: CLIENT_URL
+        sync: false
+      - key: DB_HOST
+        sync: false
+      - key: DB_PORT
+        value: 1433
+      - key: DB_INSTANCE
+        value: ""
+      - key: DB_USER
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: DB_NAME
+        value: hospitalDB
+      - key: DB_ENCRYPT
+        value: true
+      - key: DB_TRUST_SERVER_CERTIFICATE
+        value: false
+      - key: DB_CONNECTION_LIMIT
+        value: 10
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRES_IN
+        value: 8h
+      - key: SESSION_TIMEOUT_MINUTES
+        value: 30
